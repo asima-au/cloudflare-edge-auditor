@@ -1,0 +1,61 @@
+name = "edge-auditor"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = false
+preview_urls = false
+
+# No secrets in this file. Set them with:
+#   wrangler secret put WEBHOOK_MASTER_KEY
+#   wrangler secret put OPENROUTER_API_KEY   (optional: frontier top tier)
+
+[vars]
+AI_CHEAP_MODEL = "@cf/meta/llama-3.1-8b-instruct"
+AI_TOP_FALLBACK_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+# Set to an OpenRouter model id to use it as the top tier when OPENROUTER_API_KEY is set.
+AI_TOP_MODEL = ""
+
+[observability]
+enabled = true
+
+[ai]
+binding = "AI"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "edge-auditor"
+# Replace with the id printed by: wrangler d1 create edge-auditor
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[[kv_namespaces]]
+binding = "CACHE"
+# Replace with the id printed by: wrangler kv namespace create CACHE
+id = "00000000000000000000000000000000"
+
+[[r2_buckets]]
+binding = "AUDIT"
+bucket_name = "edge-auditor-audit"
+
+[[queues.producers]]
+binding = "INGEST"
+queue = "edge-auditor-ingest"
+
+[[queues.consumers]]
+queue = "edge-auditor-ingest"
+max_batch_size = 10
+max_batch_timeout = 2
+max_retries = 6
+dead_letter_queue = "edge-auditor-ingest-dlq"
+max_concurrency = 10
+
+[[queues.consumers]]
+queue = "edge-auditor-ingest-dlq"
+max_batch_size = 10
+max_batch_timeout = 5
+
+# Per-tenant limit: 600 requests a minute absorbs bursts of 50+/min with headroom.
+[[ratelimits]]
+name = "RATE_LIMITER"
+namespace_id = "1001"
+simple = { limit = 600, period = 60 }

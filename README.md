@@ -1,0 +1,137 @@
+# Cloudflare Edge Auditor
+
+An Australian GST, BAS and payroll compliance engine on Cloudflare Workers.
+Deterministic tax rules do the work; AI is used only to label a line's GST
+treatment when the rules cannot, and it never computes an amount.
+
+## How a transaction flows
+
+```
+POST /v1/transactions ──► auth (API key → tenant) ──► rate limit ──► Zod validation
+        │                                                              │
+        ◄──────────── 202 Accepted (no D1 write, no AI call) ◄── Queue.send (durable)
+                                                                       │
+Queue consumer ─► re-validate ─► idempotency check (D1 UNIQUE tenant+key)
+              ─► rules-engine.classifyDeterministic ─► ai-auditor cascade (only if needed)
+              ─► rules-engine.evaluateTransaction (GST, invoice, withholding, FBT, car limit, super)
+              ─► duplicate-invoice detection ─► ledger.buildJournal (must balance)
+              ─► one D1 batch (transaction + journal + findings, all or nothing)
+              ─► audit-trail.appendAudit (SHA-256 hash chain: D1 index + R2 record)
+Failures: exponential backoff with jitter (10 s → 15 min), 6 retries, then the DLQ → dead_letters table.
+```
+
+| File | Role |
+| --- | --- |
+| `src/rules-engine.ts` | Pure, deterministic tax rules: GST registration, rounding (invoice/supply), tax-invoice elements, no-ABN withholding, BAS labels and due dates, entertainment/FBT, car limit, instant asset write-off, SG and Payday Super, resident income tax |
+| `src/tax-tables.ts` | Every statutory figure, by financial year, with its ATO source |
+| `src/ai-auditor.ts` | Classification cascade: rules → Llama 3.1 8B → top tier (≥ $1,000 or low confidence) → conservative default + review flag |
+| `src/ledger.ts` | Double-entry journals; unbalanced journals are refused |
+| `src/audit-trail.ts` | Tamper-evident hash chain per tenant; `verifyChain` recomputes it |
+| `src/security.ts` | Hashed API keys, tenant isolation, HMAC webhooks, rate limiting |
+| `src/pipeline.ts` | Queue consumer |
+| `src/index.ts` | HTTP routes, queue and DLQ handlers |
+| `migrations/0001_init.sql` | D1 schema; triggers make processed records immutable |
+
+## Guarantees and how they are enforced
+
+- **Exact money**: amounts are integer cents end to end (Zod rejects fractions); division uses BigInt; GST rounds to the nearest cent, half up.
+- **No lost data**: the 202 is returned only after `Queue.send` resolves; processing retries with backoff; poison messages land in `dead_letters` and show as `failed` on `GET /v1/transactions/:id`.
+- **No double counting**: `UNIQUE (tenant_id, idempotency_key)` in D1 is the guarantee; a KV entry only short-circuits retries. The same key with a different body is a 409 (or, if it races past KV, an audited conflict).
+- **Immutable records**: triggers refuse UPDATE/DELETE on transactions, journals, findings and the audit index. Corrections are adjustment notes (`"adjustment": true`).
+- **Tamper evidence**: each audit record's hash covers its content and the previous hash; `GET /v1/audit/verify` recomputes the chain from R2.
+- **Tenant isolation**: the tenant comes from the API key, never from the request, and every query filters on `tenant_id`.
+- **AI containment**: the model chooses from fixed enums, its JSON is schema-checked, it cannot override a client- or rule-given treatment, and the transaction text is passed as data.
+
+## API
+
+All `/v1` routes need `Authorization: Bearer eak_<keyId>_<secret>`, except the webhook.
+
+| Method | Path | |
+| --- | --- | --- |
+| POST | `/v1/transactions` | One transaction → `202 {id}` (`200` duplicate, `409` key reuse, `422` invalid) |
+| POST | `/v1/transactions/batch` | `{ "transactions": [...] }`, up to 100 → `207` with a status per item |
+| GET | `/v1/transactions/:id` | `pending`, `processed`, `needs_review` or `failed`, with findings, BAS effect and journal |
+| GET | `/v1/bas?from=&to=[&basis=cash\|accruals][&simpler=true]` | BAS labels in whole dollars (and cents), net GST, due date, review warnings |
+| GET | `/v1/obligations` | Frequency, cash-basis and Simpler BAS eligibility from GST turnover |
+| GET | `/v1/audit/verify?from=1&limit=500` | Recomputes the tenant's hash chain |
+| POST | `/v1/webhooks/transactions` | Same body as `/v1/transactions`; signed with `X-Edge-Auditor-Tenant` and `X-Edge-Auditor-Signature: t=<unix>,v1=<hmac>` |
+
+Example body (amounts in cents):
+
+```json
+{
+  "idempotencyKey": "bill-2026-08-0142",
+  "kind": "purchase",
+  "date": "2026-08-14",
+  "paidDate": "2026-08-20",
+  "currency": "AUD",
+  "amountsIncludeGst": true,
+  "counterparty": { "name": "Officeworks", "abn": "51 824 753 556", "invoiceNumber": "INV-100" },
+  "lines": [{ "description": "printer paper", "amountCents": 110000, "gstTreatment": "taxable" }],
+  "statedGstCents": 10000,
+  "taxInvoice": {
+    "labelledTaxInvoice": true, "sellerName": "Officeworks", "sellerAbn": "51824753556",
+    "issueDate": "2026-08-14", "itemsDescribed": true, "gstShownCents": 10000,
+    "taxableExtentShown": true, "buyerName": "Acme Pty Ltd"
+  }
+}
+```
+
+## Statutory figures (checked 7 December 2026)
+
+| Rule | 2025-26 | 2026-27 |
+| --- | --- | --- |
+| GST registration | $75k; NFP $150k; taxi/ride-sourcing $0 | same |
+| Receipt only | ≤ $82.50 incl. GST | same |
+| Buyer identity on tax invoice | ≥ $1,000 incl. GST | same |
+| No-ABN withholding | 47% when > $75 excl. GST | same |
+| Monthly BAS / cash basis & Simpler BAS | ≥ $20M / < $10M | same |
+| Car limit | $69,674 | $69,883 |
+| Instant asset write-off | < $20,000, turnover < $10M | same (made permanent from 1 July 2026) |
+| Super guarantee | 12%, $62,500 per quarter | 12%, $270,830 per year (Payday Super: fund must receive it within 7 business days) |
+| Resident rates | 0 / 16 / 30 / 37 / 45% | 0 / 15 / 30 / 37 / 45%, plus 2% Medicare |
+
+Sources are in `src/tax-tables.ts`. A date outside these two years is rejected with 422 until a table is added.
+
+## Known limits (deliberate, documented)
+
+- **Cash basis** attributes the whole transaction on `paidDate`; partial payments must be sent as separate transactions.
+- **No-ABN withholding** rounds to the nearest cent; the ATO publishes no specific rounding rule for it. Confirm with your tax agent.
+- **Income tax** is brackets plus the 2% Medicare levy, before offsets (LITO) and the low-income Medicare reduction.
+- **Business days** include national public holidays only; set each tenant's state holidays in `tenants.state_holidays`.
+- **`motor_vehicle`** means a car under the car-limit definition (not, e.g., a ute carrying one tonne or more).
+- **Full BAS** returns G1–G4, G10, G11, 1A, 1B, W1, W2 and W4. G5, G6 and G9 derive from these; G7 and G13–G20 are not produced.
+- **KV is a cache**: a revoked key can work for up to 5 minutes; webhook replay protection is best effort across locations (ingestion is idempotent regardless).
+- **Rate limiting** uses the Workers Rate Limiting binding rather than KV counters, because KV writes are not atomic.
+
+## Deploy
+
+```bash
+pnpm i
+wrangler d1 create edge-auditor              # put the id in wrangler.toml
+wrangler kv namespace create CACHE           # put the id in wrangler.toml
+wrangler r2 bucket create edge-auditor-audit
+wrangler queues create edge-auditor-ingest
+wrangler queues create edge-auditor-ingest-dlq
+wrangler d1 migrations apply edge-auditor --remote
+wrangler secret put WEBHOOK_MASTER_KEY
+wrangler secret put OPENROUTER_API_KEY       # optional, with AI_TOP_MODEL set
+```
+
+Then add an R2 bucket lock rule on the `audit/` prefix for at least 5 years
+(1,827 days) in the dashboard (R2 → bucket → Settings → Bucket lock rules) so
+audit records cannot be deleted or overwritten during the retention period.
+
+Create a tenant with SQL (`wrangler d1 execute edge-auditor --remote --command "INSERT INTO tenants ..."`), then a key:
+
+```bash
+node scripts/create-api-key.mjs <tenant-id> "label"   # prints the key once and the SQL to register its hash
+```
+
+## Develop
+
+```bash
+pnpm run check   # typecheck (Worker + tests) and the full test suite
+```
+
+Tests run the real migration on SQLite (`node:sqlite`) with in-memory KV/R2/Queue fakes, end to end from HTTP to BAS and audit verification.

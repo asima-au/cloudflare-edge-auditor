@@ -1,0 +1,27 @@
+{
+  "name": "cloudflare-edge-auditor",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Australian GST/BAS/payroll compliance engine on Cloudflare Workers: deterministic rules first, AI only for classification.",
+  "license": "UNLICENSED",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p test",
+    "check": "tsc --noEmit && tsc --noEmit -p test && vitest run",
+    "db:migrate:local": "wrangler d1 migrations apply edge-auditor --local",
+    "create-key": "node scripts/create-api-key.mjs"
+  },
+  "dependencies": {
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260702.1",
+    "@types/node": "^22.20.7",
+    "typescript": "~5.9.3",
+    "vitest": "^3.2.7",
+    "wrangler": "^4.159.0"
+  }
+}
