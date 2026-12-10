@@ -1,5 +1,12 @@
 # Cloudflare Edge Auditor
 
+[![Tests](https://github.com/asima-au/cloudflare-edge-auditor/actions/workflows/test.yml/badge.svg)](https://github.com/asima-au/cloudflare-edge-auditor/actions/workflows/test.yml)
+
+> **Status:** working prototype. 59 automated tests pass locally and in CI.
+> It is not yet deployed for production use. This is not tax advice: the
+> statutory figures are sourced from the ATO (see below), but check them
+> with a registered tax agent before relying on any output.
+
 An Australian GST, BAS and payroll compliance engine on Cloudflare Workers.
 Deterministic tax rules do the work; AI is used only to label a line's GST
 treatment when the rules cannot, and it never computes an amount.
