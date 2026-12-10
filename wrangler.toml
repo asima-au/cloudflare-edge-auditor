@@ -10,8 +10,8 @@ preview_urls = false
 #   wrangler secret put OPENROUTER_API_KEY   (optional: frontier top tier)
 
 [vars]
-AI_CHEAP_MODEL = "@cf/meta/llama-3.1-8b-instruct"
-AI_TOP_FALLBACK_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+AI_CHEAP_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+AI_TOP_FALLBACK_MODEL = "@cf/openai/gpt-oss-120b"
 # Set to an OpenRouter model id to use it as the top tier when OPENROUTER_API_KEY is set.
 AI_TOP_MODEL = ""
 

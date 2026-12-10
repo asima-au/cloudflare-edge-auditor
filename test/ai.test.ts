@@ -32,10 +32,10 @@ describe("AI cascade", () => {
 
   it("uses the cheap model when it is confident", async () => {
     const tx = unknown(5_000);
-    const d = deps(async () => reply("taxable", 0.95), async () => reply("gst_free", 0.99));
+    const d = deps(async () => reply("gst_free", 0.95), async () => reply("taxable", 0.99));
     const r = await classifyWithCascade(tx, classifyDeterministic(tx), d);
     expect(r).toMatchObject({ tier: "cheap", model: "cheap", needsReview: false });
-    expect(r.classified[0]).toMatchObject({ gstTreatment: "taxable", source: "ai" });
+    expect(r.classified[0]).toMatchObject({ gstTreatment: "gst_free", source: "ai" });
   });
 
   it("escalates when the cheap model is unsure or returns junk", async () => {
@@ -46,6 +46,31 @@ describe("AI cascade", () => {
       expect(r.tier).toBe("top");
       expect(d.calls).toEqual(["cheap", "top"]);
     }
+  });
+
+  it("never lets a model lower the GST payable without review", async () => {
+    const sale = () => transactionSchema.parse({ ...purchase({ taxInvoice: undefined }), kind: "sale", lines: [{ description: "Widgets", amountCents: 5_000 }] });
+    const cases: Array<[ReturnType<typeof unknown>, string, boolean]> = [
+      [unknown(5_000), "taxable", true], // purchase: a GST credit would be claimed
+      [unknown(5_000), "gst_free", false], // purchase: no credit, conservative
+      [sale(), "gst_free", true], // sale: GST would be left off
+      [sale(), "taxable", false], // sale: GST charged, conservative
+    ];
+    for (const [tx, treatment, review] of cases) {
+      const d = deps(async () => reply(treatment, 0.95), async () => reply(treatment, 0.95));
+      const r = await classifyWithCascade(tx, classifyDeterministic(tx), d);
+      expect(r.needsReview).toBe(review);
+      expect(r.findings.some((f) => f.code === "AI_LOWERS_GST")).toBe(review);
+    }
+  });
+
+  it("treats GST shown on the tax invoice as stated GST", async () => {
+    const tx = transactionSchema.parse({ ...purchase(), lines: [{ description: "Quarterly advisory retainer", amountCents: 110_000 }] });
+    const d = deps(async () => reply("gst_free", 0.99), async () => reply("gst_free", 0.99));
+    const r = await classifyWithCascade(tx, classifyDeterministic(tx), d);
+    expect(r.tier).toBe("deterministic");
+    expect(d.calls).toEqual([]);
+    expect(r.classified[0]).toMatchObject({ gstTreatment: "taxable", source: "rule" });
   });
 
   it("sends $1,000+ straight to the top tier", async () => {

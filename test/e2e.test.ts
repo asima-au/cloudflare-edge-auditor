@@ -101,9 +101,18 @@ describe("ingestion API", () => {
       method: "POST",
       body: JSON.stringify({ idempotencyKey: "pay-0001", kind: "payroll", date: "2026-08-14", currency: "AUD", counterparty: { name: "Jane" }, payroll: { employeeId: "e1", payday: "2026-08-14", grossCents: 500_000, withheldCents: 100_000, oteCents: 500_000 } }),
     });
+    // Unpaid no-ABN purchase: withholding is due at payment, so it is not in W4 yet, but the BAS says so.
+    await call("/v1/transactions", {
+      method: "POST",
+      body: JSON.stringify(purchase({ idempotencyKey: "noabn-0001", paidDate: undefined, taxInvoice: undefined, amountsIncludeGst: false, counterparty: { name: "Joe Contractor" }, lines: [{ description: "labour", amountCents: 100_000, gstTreatment: "out_of_scope" }] })),
+    });
     await drain();
 
     const bas = (await (await call("/v1/bas?from=2026-07-01&to=2026-09-30")).json()) as Record<string, unknown>;
+    expect(bas.warnings).toEqual([
+      "1 transaction(s) in this period need review before lodging",
+      "1 unpaid purchase(s) need no-ABN withholding; W4 includes them once a paid date is recorded",
+    ]);
     expect(bas).toMatchObject({
       form: "full",
       basis: "accruals",
@@ -113,7 +122,7 @@ describe("ingestion API", () => {
     });
 
     const v = (await (await call("/v1/audit/verify")).json()) as { ok: boolean; checked: number };
-    expect(v).toEqual({ ok: true, checked: 3, firstBadSeq: null, reason: null });
+    expect(v).toEqual({ ok: true, checked: 4, firstBadSeq: null, reason: null });
 
     // Tamper with one stored record: verification must catch it.
     const [k] = [...env.AUDIT.store.keys()].sort();

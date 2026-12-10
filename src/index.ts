@@ -271,7 +271,13 @@ async function getBas(env: Env, tenantId: string, url: URL): Promise<Response> {
   )
     .bind(tenantId, q.data.from, q.data.to)
     .first<Record<string, number>>();
-  if (!g || !w) throw new Error("BAS query returned no row");
+  // No-ABN withholding is reported at W4 when the supplier is paid, so unpaid ones are not in W4 yet.
+  const unpaidW4 = await env.DB.prepare(
+    "SELECT COUNT(*) n FROM transactions WHERE tenant_id = ? AND w4_cents > 0 AND cash_date IS NULL AND accrual_date <= ?",
+  )
+    .bind(tenantId, q.data.to)
+    .first<{ n: number }>();
+  if (!g || !w || !unpaidW4) throw new Error("BAS query returned no row");
 
   const labels: Record<string, number> = simpler
     ? { G1: g.g1!, "1A": g.a1!, "1B": g.b1! }
@@ -300,7 +306,12 @@ async function getBas(env: Env, tenantId: string, url: URL): Promise<Response> {
       netGst: { cents: g.a1! - g.b1!, dollars: wholeDollars(g.a1!) - wholeDollars(g.b1!), payable: g.a1! >= g.b1! },
       transactions: g.n,
       needsReview: review,
-      warnings: review > 0 ? [`${review} transaction(s) in this period need review before lodging`] : [],
+      warnings: [
+        ...(review > 0 ? [`${review} transaction(s) in this period need review before lodging`] : []),
+        ...(unpaidW4.n > 0
+          ? [`${unpaidW4.n} unpaid purchase(s) need no-ABN withholding; W4 includes them once a paid date is recorded`]
+          : []),
+      ],
     },
     200,
   );

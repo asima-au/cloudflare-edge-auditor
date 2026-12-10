@@ -2,11 +2,15 @@
 //
 // Cascade (cheapest first):
 //   0. rules-engine.classifyDeterministic: free, exact, explainable.
-//   1. Cheap model (Workers AI, Llama 3.1 8B) for small transactions.
+//   1. Cheap model (Workers AI, Llama 3.3 70B) for small transactions.
 //   2. Top-tier model for transactions of $1,000 or more, or when tier 1 is
 //      unsure (confidence < 0.8), invalid or unavailable.
 //   3. If every model fails: a conservative default (sales taxable, purchases
 //      without a GST credit) and the transaction is marked for human review.
+//
+// A model never lowers the GST payable on its own: a line it classifies as a
+// creditable purchase, or as a sale without GST, is marked for human review.
+// Its conservative answers (GST on a sale, no credit on a purchase) stand.
 //
 // The model only chooses a GST treatment and category from fixed enums. It
 // never sees instructions from the transaction as instructions, never
@@ -16,8 +20,9 @@ import { aiClassificationSchema, CATEGORIES, GST_TREATMENTS, type AiClassificati
 import type { Classified, Finding } from "./rules-engine";
 import { sumCents } from "./money";
 
-export const CHEAP_MODEL = "@cf/meta/llama-3.1-8b-instruct";
-export const TOP_FALLBACK_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+// Chosen from a live comparison on Workers AI (December 2026); Llama 3.1 8B was retired on 2026-05-30.
+export const CHEAP_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+export const TOP_FALLBACK_MODEL = "@cf/openai/gpt-oss-120b";
 export const TOP_TIER_FROM_CENTS = 100_000; // $1,000
 export const MIN_CONFIDENCE = 0.8;
 
@@ -44,8 +49,12 @@ export interface AiDeps {
 const SYSTEM_PROMPT = `You classify Australian business transaction lines for GST (A New Tax System (Goods and Services Tax) Act 1999).
 For each line give:
 - gstTreatment: one of ${GST_TREATMENTS.join(", ")}
-  taxable = 10% GST applies; gst_free = e.g. basic food, most health, education, exports of services; export = goods exported;
-  input_taxed = financial supplies, residential rent; out_of_scope = not a supply (wages, government taxes and fines, private items, overseas suppliers not registered).
+  taxable = 10% GST applies: most goods and services from a GST-registered business, including software, subscriptions,
+  digital and professional services, commercial rent, fuel, equipment and stationery.
+  gst_free = the statutory list only: basic food and drink ingredients (bread, milk, meat, fruit, vegetables, tea and coffee beans),
+  most medical and health services, education courses, childcare, exports of services to non-residents;
+  export = goods exported; input_taxed = financial supplies (bank fees, interest, loans), residential rent;
+  out_of_scope = not a supply (wages, government taxes and fines, private items, overseas suppliers not registered).
 - category: one of ${CATEGORIES.join(", ")}
   capital = an asset used for more than a year; entertainment = food, drink or recreation provided to staff or clients; motor_vehicle = a car.
 - confidence: 0 to 1. Use below 0.8 whenever the description is ambiguous.
@@ -84,8 +93,13 @@ export function parseClassification(text: string, indices: readonly number[]): A
 
 async function attempt(call: ModelCall, model: string, tx: TransactionInput, indices: number[]): Promise<AiClassification | null> {
   try {
-    return parseClassification(await call(model, SYSTEM_PROMPT, userPrompt(tx, indices)), indices);
-  } catch {
+    const text = await call(model, SYSTEM_PROMPT, userPrompt(tx, indices));
+    const parsed = parseClassification(text, indices);
+    // Log the shape of the failure, never the transaction itself.
+    if (!parsed) console.warn(JSON.stringify({ event: "ai_unparseable", model, length: text.length, head: text.slice(0, 80) }));
+    return parsed;
+  } catch (err) {
+    console.warn(JSON.stringify({ event: "ai_call_failed", model, error: err instanceof Error ? err.message.slice(0, 200) : "unknown" }));
     return null;
   }
 }
@@ -142,8 +156,16 @@ export async function classifyWithCascade(tx: TransactionInput, deterministic: R
         : { gstTreatment: "gst_free", category: tx.lines[i]!.category, source: "rule", confidence: 0, reason: "conservative default: no GST credit claimed" };
   }
 
-  const needsReview = !result || lowConfidence || (highValue && tier !== "top");
+  // A model may not lower the GST payable on its own: a credit claimed on a purchase, or a sale left
+  // without GST, waits for a person. Live tests showed models wrong in both directions.
+  const lowersGst = unresolved.some((i) => {
+    const c = merged[i]!;
+    if (c.source !== "ai") return false;
+    return tx.kind === "purchase" ? c.gstTreatment === "taxable" : c.gstTreatment !== "taxable";
+  });
+  const needsReview = !result || lowConfidence || lowersGst || (highValue && tier !== "top");
   if (result && lowConfidence) findings.push({ code: "AI_LOW_CONFIDENCE", severity: "warning", message: "classification confidence below 0.8; review before lodging" });
+  if (lowersGst) findings.push({ code: "AI_LOWERS_GST", severity: "warning", message: "a model's classification lowers the GST payable; confirm the GST treatment before lodging" });
   return { classified: merged as Classified[], tier: result ? tier : "default", model, findings, needsReview };
 }
 
@@ -156,10 +178,12 @@ export function workersAiCall(ai: Ai): ModelCall {
         { role: "system", content: system },
         { role: "user", content: user },
       ],
-      max_tokens: 800,
+      // Reasoning models spend tokens thinking before they answer; only what is used is billed.
+      max_tokens: 2000,
       temperature: 0,
-    } as never)) as { response?: unknown };
-    const r = out?.response;
+    } as never)) as { response?: unknown; choices?: Array<{ message?: { content?: unknown } }> };
+    // Most models answer in `response` (a string, or parsed JSON); OpenAI-style models in `choices`.
+    const r = out?.response ?? out?.choices?.[0]?.message?.content;
     return typeof r === "string" ? r : JSON.stringify(r ?? "");
   };
 }

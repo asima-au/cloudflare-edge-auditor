@@ -2,10 +2,11 @@
 
 [![Tests](https://github.com/asima-au/cloudflare-edge-auditor/actions/workflows/test.yml/badge.svg)](https://github.com/asima-au/cloudflare-edge-auditor/actions/workflows/test.yml)
 
-> **Status:** working prototype. 59 automated tests pass locally and in CI.
-> It is not yet deployed for production use. This is not tax advice: the
-> statutory figures are sourced from the ATO (see below), but check them
-> with a registered tax agent before relying on any output.
+> **Status:** deployed and tested live on Cloudflare (10 December 2026, test
+> instance; [results below](#live-test-10-december-2026)). 61 automated tests
+> pass in CI. Not yet in production use with real client data. This is not
+> tax advice: the statutory figures are sourced from the ATO (see below), but
+> check them with a registered tax agent before relying on any output.
 
 An Australian GST, BAS and payroll compliance engine on Cloudflare Workers.
 Deterministic tax rules do the work; AI is used only to label a line's GST
@@ -31,7 +32,7 @@ Failures: exponential backoff with jitter (10 s → 15 min), 6 retries, then the
 | --- | --- |
 | `src/rules-engine.ts` | Pure, deterministic tax rules: GST registration, rounding (invoice/supply), tax-invoice elements, no-ABN withholding, BAS labels and due dates, entertainment/FBT, car limit, instant asset write-off, SG and Payday Super, resident income tax |
 | `src/tax-tables.ts` | Every statutory figure, by financial year, with its ATO source |
-| `src/ai-auditor.ts` | Classification cascade: rules → Llama 3.1 8B → top tier (≥ $1,000 or low confidence) → conservative default + review flag |
+| `src/ai-auditor.ts` | Classification cascade: rules → Llama 3.3 70B → GPT-OSS 120B (≥ $1,000 or low confidence) → conservative default + review flag. A model never lowers the GST payable without human review |
 | `src/ledger.ts` | Double-entry journals; unbalanced journals are refused |
 | `src/audit-trail.ts` | Tamper-evident hash chain per tenant; `verifyChain` recomputes it |
 | `src/security.ts` | Hashed API keys, tenant isolation, HMAC webhooks, rate limiting |
@@ -99,6 +100,48 @@ Example body (amounts in cents):
 | Resident rates | 0 / 16 / 30 / 37 / 45% | 0 / 15 / 30 / 37 / 45%, plus 2% Medicare |
 
 Sources are in `src/tax-tables.ts`. A date outside these two years is rejected with 422 until a table is added.
+
+## Live test (10 December 2026)
+
+A test instance ran on Cloudflare Workers with real D1, KV, R2, Queues (with a
+dead-letter queue), Workers AI and the rate limiter. A test tenant sent 22
+transactions over three rounds: purchases, sales, an export, payroll, a no-ABN
+contractor, client entertainment, an $88,000 car, a webhook delivery and lines
+with no GST treatment for the AI to classify.
+
+**Matched hand calculations**
+
+| Case | Result |
+| --- | --- |
+| $1,100 purchase with a full tax invoice | 1B $100, G11 $1,100 |
+| $2,200 sale, $5,000 export | 1A $200; G1 $7,200, G2 $5,000 |
+| Payroll: $5,000 gross, $1,000 withheld | W1 $5,000, W2 $1,000, Payday Super due date |
+| $1,000 to a supplier with no ABN | W4 $470 (47%), flagged for review |
+| $330 client dinner, no FBT | No GST credit, warning raised |
+| $88,000 car | Credit capped at the 2026–27 car limit: $6,353 |
+| BAS for Oct–Dec 2026 | Due 1 March 2027 (28 February is a Sunday) |
+| Duplicate send, replayed webhook, bad signature, bad key, invalid body | 200 duplicate, 401, 401, 401, 422 |
+| Ledger | 59 journal lines, debits minus credits = 0 |
+| Audit chain | `/v1/audit/verify` ok across all 22 records |
+| Edit a stored transaction in D1 | Refused by the database trigger |
+| Dead-letter queue | Empty |
+
+**Found live, fixed and covered by new tests**
+
+1. **Retired AI model.** Llama 3.1 8B was retired on Workers AI on 30 May 2026,
+   so the cheap tier silently failed and every line went to the top tier.
+   Model failures are now logged, and the models were re-chosen by a live
+   comparison: Llama 3.3 70B got 5 of 5 test lines right, while Llama 4 Scout
+   called coffee beans and bank fees taxable.
+2. **AI could lower GST unreviewed.** One model called a software subscription
+   GST-free. A model's answer now stands only when it is the conservative one
+   (GST on a sale, no credit on a purchase). Anything that lowers the GST
+   payable is marked `AI_LOWERS_GST` and held for review.
+3. **GST shown on the tax invoice was ignored.** An invoice showing exactly
+   1/11 GST still went to the AI. It is now settled by the rules, at no cost.
+4. **Unpaid no-ABN withholding was invisible.** W4 is reported when the
+   supplier is paid, so an unpaid one was missing with no explanation. The BAS
+   now warns about it.
 
 ## Known limits (deliberate, documented)
 

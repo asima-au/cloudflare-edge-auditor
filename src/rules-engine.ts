@@ -411,11 +411,11 @@ const RULES: ReadonlyArray<{ re: RegExp; treatment: GstTreatment; reason: string
 export function classifyDeterministic(tx: TransactionInput): Array<Classified | null> {
   const allTaxableGst = (method: RoundingMethod) =>
     sumCents(computeGst(tx.lines.map((l) => ({ amountCents: l.amountCents, taxable: true })), tx.amountsIncludeGst, method).map((a) => a.gstCents));
+  // The GST the document states: the client's figure, else the amount shown on the tax invoice.
+  const stated = tx.statedGstCents ?? tx.taxInvoice?.gstShownCents;
   const statedMeansAllTaxable =
-    tx.statedGstCents !== undefined &&
-    tx.statedGstCents > 0 &&
-    (tx.statedGstCents === allTaxableGst("invoice") || tx.statedGstCents === allTaxableGst("supply"));
-  const statedZero = tx.statedGstCents === 0;
+    stated !== undefined && stated > 0 && (stated === allTaxableGst("invoice") || stated === allTaxableGst("supply"));
+  const statedZero = stated === 0;
 
   return tx.lines.map((l) => {
     if (l.gstTreatment) return { gstTreatment: l.gstTreatment, category: l.category, source: "client", confidence: 1, reason: "given by client" };
