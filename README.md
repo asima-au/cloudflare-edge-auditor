@@ -162,6 +162,7 @@ check.
 - **No-ABN withholding** rounds to the nearest cent; the ATO publishes no specific rounding rule for it. Confirm with your tax agent.
 - **Income tax** is brackets plus the 2% Medicare levy, before offsets (LITO) and the low-income Medicare reduction.
 - **Business days** include national public holidays only; set each tenant's state holidays in `tenants.state_holidays`.
+- **Meal entertainment** is all or nothing per transaction: `fbtApplies` gives a full GST credit, otherwise none. The 50/50 split method is not modelled; send the creditable half as a separate transaction with `fbtApplies: true`.
 - **`motor_vehicle`** means a car under the car-limit definition (not, e.g., a ute carrying one tonne or more).
 - **Full BAS** returns G1–G4, G10, G11, 1A, 1B, W1, W2 and W4. G5, G6 and G9 derive from these; G7 and G13–G20 are not produced.
 - **KV is a cache**: a revoked key can work for up to 5 minutes; webhook replay protection is best effort across locations (ingestion is idempotent regardless).
