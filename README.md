@@ -143,6 +143,19 @@ with no GST treatment for the AI to classify.
    supplier is paid, so an unpaid one was missing with no explanation. The BAS
    now warns about it.
 
+## Demo
+
+Against any deployed instance, with an API key for a test tenant:
+
+```bash
+EDGE_AUDITOR_URL=https://<your-worker>.workers.dev EDGE_AUDITOR_KEY=eak_... pnpm run demo
+```
+
+It sends seven sample transactions (a purchase, a sale, a no-ABN contractor,
+client entertainment, an $88,000 car, an unclassified line for the AI and a
+payroll run), then prints how each was handled, the BAS and the audit-chain
+check.
+
 ## Known limits (deliberate, documented)
 
 - **Cash basis** attributes the whole transaction on `paidDate`; partial payments must be sent as separate transactions.

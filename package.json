@@ -12,7 +12,8 @@
     "typecheck": "tsc --noEmit && tsc --noEmit -p test",
     "check": "tsc --noEmit && tsc --noEmit -p test && vitest run",
     "db:migrate:local": "wrangler d1 migrations apply edge-auditor --local",
-    "create-key": "node scripts/create-api-key.mjs"
+    "create-key": "node scripts/create-api-key.mjs",
+    "demo": "node scripts/demo.mjs"
   },
   "dependencies": {
     "zod": "^3.25.76"
