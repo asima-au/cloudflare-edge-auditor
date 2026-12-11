@@ -3,7 +3,7 @@
 [![Tests](https://github.com/asima-au/cloudflare-edge-auditor/actions/workflows/test.yml/badge.svg)](https://github.com/asima-au/cloudflare-edge-auditor/actions/workflows/test.yml)
 
 > **Status:** deployed and tested live on Cloudflare (10 December 2026, test
-> instance; [results below](#live-test-10-december-2026)). 61 automated tests
+> instance; [results below](#live-test-10-december-2026)). 62 automated tests
 > pass in CI. Not yet in production use with real client data. This is not
 > tax advice: the statutory figures are sourced from the ATO (see below), but
 > check them with a registered tax agent before relying on any output.
@@ -38,7 +38,7 @@ Failures: exponential backoff with jitter (10 s → 15 min), 6 retries, then the
 | `src/security.ts` | Hashed API keys, tenant isolation, HMAC webhooks, rate limiting |
 | `src/pipeline.ts` | Queue consumer |
 | `src/index.ts` | HTTP routes, queue and DLQ handlers |
-| `migrations/0001_init.sql` | D1 schema; triggers make processed records immutable |
+| `migrations/` | D1 schema (`0001_init.sql`; triggers make processed records immutable) and the meal entertainment election (`0002`) |
 
 ## Guarantees and how they are enforced
 
@@ -162,7 +162,7 @@ check.
 - **No-ABN withholding** rounds to the nearest cent; the ATO publishes no specific rounding rule for it. Confirm with your tax agent.
 - **Income tax** is brackets plus the 2% Medicare levy, before offsets (LITO) and the low-income Medicare reduction.
 - **Business days** include national public holidays only; set each tenant's state holidays in `tenants.state_holidays`.
-- **Meal entertainment** is all or nothing per transaction: `fbtApplies` gives a full GST credit, otherwise none. The 50/50 split method is not modelled; send the creditable half as a separate transaction with `fbtApplies: true`.
+- **Meal entertainment** (`meal_entertainment`) follows the tenant's FBT election in `tenants.meal_entertainment_method`: `actual` uses each transaction's `fbtApplies` (full credit or none); `fifty_fifty` claims half the GST credit on every meal entertainment line, after business-use apportionment, rounded half up. The election is per FBT year (1 April to 31 March), so change the setting at the year boundary. Other entertainment (`entertainment`: recreation, tickets, holidays) is outside the 50/50 method and always follows `fbtApplies`.
 - **`motor_vehicle`** means a car under the car-limit definition (not, e.g., a ute carrying one tonne or more).
 - **Full BAS** returns G1–G4, G10, G11, 1A, 1B, W1, W2 and W4. G5, G6 and G9 derive from these; G7 and G13–G20 are not produced.
 - **KV is a cache**: a revoked key can work for up to 5 minutes; webhook replay protection is best effort across locations (ingestion is idempotent regardless).

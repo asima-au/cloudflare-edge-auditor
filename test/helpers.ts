@@ -31,7 +31,9 @@ class FakeStatement {
 
 export function fakeD1(): D1Database {
   const db = new DatabaseSync(":memory:");
-  db.exec(readFileSync(new URL("../migrations/0001_init.sql", import.meta.url), "utf8"));
+  for (const file of ["0001_init.sql", "0002_meal_entertainment_method.sql"]) {
+    db.exec(readFileSync(new URL(`../migrations/${file}`, import.meta.url), "utf8"));
+  }
   const d1 = {
     raw: db,
     prepare: (sql: string) => new FakeStatement(db, sql),

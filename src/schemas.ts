@@ -18,7 +18,11 @@ export const isoDate = z
 export const GST_TREATMENTS = ["taxable", "gst_free", "export", "input_taxed", "out_of_scope"] as const;
 export type GstTreatment = (typeof GST_TREATMENTS)[number];
 
-export const CATEGORIES = ["general", "capital", "entertainment", "motor_vehicle"] as const;
+/**
+ * `meal_entertainment` is food and drink provided as entertainment (the 50/50 split method can apply to it);
+ * `entertainment` is other entertainment, such as recreation, tickets or holidays.
+ */
+export const CATEGORIES = ["general", "capital", "entertainment", "meal_entertainment", "motor_vehicle"] as const;
 export type Category = (typeof CATEGORIES)[number];
 
 export const lineSchema = z

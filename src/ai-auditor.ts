@@ -56,7 +56,8 @@ For each line give:
   export = goods exported; input_taxed = financial supplies (bank fees, interest, loans), residential rent;
   out_of_scope = not a supply (wages, government taxes and fines, private items, overseas suppliers not registered).
 - category: one of ${CATEGORIES.join(", ")}
-  capital = an asset used for more than a year; entertainment = food, drink or recreation provided to staff or clients; motor_vehicle = a car.
+  capital = an asset used for more than a year; meal_entertainment = food or drink provided as entertainment to staff or clients (not light refreshments at work);
+  entertainment = other entertainment such as recreation, tickets or holidays; motor_vehicle = a car.
 - confidence: 0 to 1. Use below 0.8 whenever the description is ambiguous.
 - reason: one short sentence.
 Also list anomalies: anything that looks wrong for an audit (personal expense, split purchase, mismatched description), or [].

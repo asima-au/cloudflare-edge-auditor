@@ -25,7 +25,7 @@ import { buildJournal, assertBalanced, UnbalancedJournalError } from "../src/led
 import { purchase, VALID_ABN } from "./helpers";
 
 const T27 = TAX_TABLES["2026-27"];
-const TENANT: TenantProfile = { gstRegistered: true, roundingMethod: "invoice", aggregatedTurnoverCents: 50_000_000, stateHolidays: new Set() };
+const TENANT: TenantProfile = { gstRegistered: true, roundingMethod: "invoice", aggregatedTurnoverCents: 50_000_000, stateHolidays: new Set(), mealEntertainmentMethod: "actual" };
 const client = (t: Classified["gstTreatment"], category: Classified["category"] = "general"): Classified => ({ gstTreatment: t, category, source: "client", confidence: 1, reason: "" });
 
 describe("money", () => {
@@ -234,6 +234,38 @@ describe("evaluateTransaction + journal", () => {
     const fbt = evaluateTransaction(transactionSchema.parse({ ...base, fbtApplies: true }), [client("taxable", "entertainment")], TENANT, "2026-09-01");
     expect(fbt.totals.creditClaimableCents).toBe(5_000);
     expect(fbt.findings.map((f) => f.code)).toContain("FBT_REPORTABLE");
+  });
+
+  it("applies the 50/50 split method to meal entertainment only", () => {
+    const fifty: TenantProfile = { ...TENANT, mealEntertainmentMethod: "fifty_fifty" };
+    const line = (category: string, businessUsePercent = 100) =>
+      purchase({ lines: [{ description: "client dinner", amountCents: 55_000, gstTreatment: "taxable", category, businessUsePercent }] });
+
+    // Meal entertainment under 50/50: half the $50 credit, whether or not FBT is flagged.
+    for (const fbtApplies of [false, true]) {
+      const ev = evaluateTransaction(transactionSchema.parse({ ...line("meal_entertainment"), fbtApplies }), [client("taxable", "meal_entertainment")], fifty, "2026-09-01");
+      expect(ev.totals.creditClaimableCents).toBe(2_500);
+      expect(ev.bas.gst1b).toBe(2_500);
+      expect(ev.findings.map((f) => f.code)).toContain("ENTERTAINMENT_50_50");
+    }
+    // Odd cents round half up: $33.33 credit becomes $16.67.
+    const odd = evaluateTransaction(transactionSchema.parse(purchase({ lines: [{ description: "lunch", amountCents: 36_663, gstTreatment: "taxable", category: "meal_entertainment" }] })), [client("taxable", "meal_entertainment")], fifty, "2026-09-01");
+    expect(odd.totals.creditClaimableCents).toBe(1_667);
+
+    // Business use is applied first, then the halving: 80% of $50 = $40, half = $20.
+    const part = evaluateTransaction(transactionSchema.parse(line("meal_entertainment", 80)), [client("taxable", "meal_entertainment")], fifty, "2026-09-01");
+    expect(part.totals.creditClaimableCents).toBe(2_000);
+
+    // Recreational entertainment is outside the 50/50 method: no FBT, no credit.
+    const rec = evaluateTransaction(transactionSchema.parse(line("entertainment")), [client("taxable", "entertainment")], fifty, "2026-09-01");
+    expect(rec.totals.creditClaimableCents).toBe(0);
+    expect(rec.findings.map((f) => f.code)).toContain("ENTERTAINMENT_NO_CREDIT");
+
+    // Meal entertainment under the actual method follows fbtApplies, like other entertainment.
+    const actual = evaluateTransaction(transactionSchema.parse(line("meal_entertainment")), [client("taxable", "meal_entertainment")], TENANT, "2026-09-01");
+    expect(actual.totals.creditClaimableCents).toBe(0);
+    const actualFbt = evaluateTransaction(transactionSchema.parse({ ...line("meal_entertainment"), fbtApplies: true }), [client("taxable", "meal_entertainment")], TENANT, "2026-09-01");
+    expect(actualFbt.totals.creditClaimableCents).toBe(5_000);
   });
 
   it("caps a car's credit at 1/11 of the car limit, then apportions business use", () => {

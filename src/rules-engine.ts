@@ -478,7 +478,15 @@ export interface TenantProfile {
   roundingMethod: RoundingMethod;
   aggregatedTurnoverCents: Cents;
   stateHolidays: ReadonlySet<string>;
+  /** The employer's FBT election for meal entertainment: actual (per transaction) or the 50/50 split method. */
+  mealEntertainmentMethod: MealEntertainmentMethod;
 }
+
+export type MealEntertainmentMethod = "actual" | "fifty_fifty";
+
+const isEntertainment = (category: string) => category === "entertainment" || category === "meal_entertainment";
+/** Under the 50/50 split method, meal entertainment gets half its credit regardless of fbtApplies. */
+const usesFiftyFifty = (category: string, tenant: TenantProfile) => category === "meal_entertainment" && tenant.mealEntertainmentMethod === "fifty_fifty";
 
 /**
  * Evaluates one transaction given a GST treatment for every line.
@@ -573,7 +581,8 @@ export function evaluateTransaction(
       // A car's credit is capped at 1/11 of the car limit, then apportioned for business use.
       const creditable = c.category === "motor_vehicle" ? Math.min(a.gstCents, applyCarLimit(a.inclCents, 0, table).maxCreditCents) : a.gstCents;
       credit = divRoundHalfUp(creditable * businessUse, 100);
-      if (c.category === "entertainment" && !tx.fbtApplies) credit = 0;
+      if (usesFiftyFifty(c.category, tenant)) credit = divRoundHalfUp(credit, 2);
+      else if (isEntertainment(c.category) && !tx.fbtApplies) credit = 0;
     }
     return { index: i, ...a, gstTreatment: c.gstTreatment, category: c.category, creditClaimableCents: credit, costCents: a.inclCents - credit };
   });
@@ -581,7 +590,13 @@ export function evaluateTransaction(
   // ── Entertainment / FBT and asset flags ──
   for (const l of lines) {
     if (tx.kind !== "purchase") continue;
-    if (l.category === "entertainment") {
+    if (usesFiftyFifty(l.category, tenant)) {
+      findings.push({
+        code: "ENTERTAINMENT_50_50",
+        severity: "info",
+        message: `line ${l.index}: 50/50 split method: half the GST credit claimed and half the cost is the FBT taxable value${tx.fbtApplies ? "; fbtApplies is ignored under this method" : ""}`,
+      });
+    } else if (isEntertainment(l.category)) {
       findings.push(
         tx.fbtApplies
           ? { code: "FBT_REPORTABLE", severity: "info", message: `line ${l.index}: entertainment subject to FBT; GST credit claimable and the benefit goes in the FBT return` }

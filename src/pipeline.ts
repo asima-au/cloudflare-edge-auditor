@@ -7,7 +7,7 @@ import { appendAudit, isConstraintError } from "./audit-trail";
 import { canonicalJson } from "./crypto";
 import type { Env } from "./env";
 import { buildJournal } from "./ledger";
-import { classifyDeterministic, evaluateTransaction, type Classified, type Finding, type RoundingMethod, type TenantProfile } from "./rules-engine";
+import { classifyDeterministic, evaluateTransaction, type Classified, type Finding, type MealEntertainmentMethod, type RoundingMethod, type TenantProfile } from "./rules-engine";
 import { transactionSchema, type TransactionInput } from "./schemas";
 
 export interface QueueMessage {
@@ -30,6 +30,7 @@ interface TenantRow {
   id: string;
   gst_registered: number;
   rounding_method: RoundingMethod;
+  meal_entertainment_method: MealEntertainmentMethod;
   aggregated_turnover_cents: number;
   state_holidays: string;
 }
@@ -40,7 +41,7 @@ export async function processMessage(msg: QueueMessage, env: Env, ai: AiDeps, to
   if (!parsed.success) throw new PermanentError(`invalid transaction in queue: ${parsed.error.message}`);
   const tx = parsed.data;
 
-  const tenant = await env.DB.prepare("SELECT id, gst_registered, rounding_method, aggregated_turnover_cents, state_holidays FROM tenants WHERE id = ?")
+  const tenant = await env.DB.prepare("SELECT id, gst_registered, rounding_method, aggregated_turnover_cents, state_holidays, meal_entertainment_method FROM tenants WHERE id = ?")
     .bind(msg.tenantId)
     .first<TenantRow>();
   if (!tenant) throw new PermanentError(`unknown tenant ${msg.tenantId}`);
@@ -53,6 +54,7 @@ export async function processMessage(msg: QueueMessage, env: Env, ai: AiDeps, to
     roundingMethod: tenant.rounding_method,
     aggregatedTurnoverCents: tenant.aggregated_turnover_cents,
     stateHolidays: new Set(JSON.parse(tenant.state_holidays || "[]") as string[]),
+    mealEntertainmentMethod: tenant.meal_entertainment_method,
   };
 
   let classified: Classified[] = [];

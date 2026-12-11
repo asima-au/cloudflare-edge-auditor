@@ -68,7 +68,7 @@ export function buildJournal(tx: TransactionInput, ev: Evaluation): JournalLine[
     for (const l of ev.lines) {
       const account =
         l.category === "capital" || l.category === "motor_vehicle" ? ACCOUNTS.fixedAssets
-        : l.category === "entertainment" ? ACCOUNTS.entertainment
+        : l.category === "entertainment" || l.category === "meal_entertainment" ? ACCOUNTS.entertainment
         : ACCOUNTS.expenses;
       lines.push(dr(account, l.costCents, `line ${l.index} (${l.gstTreatment})`));
       lines.push(dr(ACCOUNTS.gstPaid, l.creditClaimableCents, `line ${l.index} GST credit`));
