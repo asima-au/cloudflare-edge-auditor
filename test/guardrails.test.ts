@@ -187,6 +187,7 @@ describe("live ABR check", () => {
     // Real pages saved from abr.business.gov.au, trimmed to the ABN details table.
     const TELSTRA = readFileSync(new URL("./fixtures/abn-history-telstra.html", import.meta.url), "utf8");
     const INVALID = readFileSync(new URL("./fixtures/abn-invalid.html", import.meta.url), "utf8");
+    const NOT_FOUND = readFileSync(new URL("./fixtures/abn-not-found.html", import.meta.url), "utf8");
     // The same page for a supplier that left GST, then had its ABN cancelled.
     const CANCELLED = TELSTRA.replace("TELSTRA CORPORATION LIMITED", "DODGY SUBBIES PTY LTD")
       .replace(/(<td>Active<\/td>\s*<td>01&nbsp;Nov&nbsp;1999<\/td>\s*<td>)\(current\)/, "$130&nbsp;Sep&nbsp;2026</td></tr><tr><td>Cancelled</td><td>01&nbsp;Oct&nbsp;2026</td><td>(current)")
@@ -211,6 +212,8 @@ describe("live ABR check", () => {
 
     it("only says 'not found' when the page says Invalid ABN; anything unexpected is unavailable", () => {
       expect(parseAbrHistoryHtml(INVALID)).toEqual({ found: false, entityName: null, active: [], gst: [] });
+      // Passes the checksum but was never issued: not active, so withholding applies.
+      expect(parseAbrHistoryHtml(NOT_FOUND)).toEqual({ found: false, entityName: null, active: [], gst: [] });
       expect(parseAbrHistoryHtml("<html><title>Just a moment...</title></html>")).toBeNull();
       expect(parseAbrHistoryHtml(TELSTRA.replace(/ABN Status/, "Status of ABN"))).toBeNull();
       expect(parseAbrHistoryHtml(TELSTRA.replace(/(<td>Active<\/td>\s*<td>)01&nbsp;Nov&nbsp;1999/, "$1sometime in 1999"))).toBeNull();

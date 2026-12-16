@@ -114,8 +114,9 @@ function lookupDate(s: string): string | null {
  * Returns null when the page is not in the expected shape: the caller then
  * reports "unavailable" instead of guessing.
  */
+// "Invalid ABN": fails the checksum. "ABN not found": passes it but was never issued.
 export function parseAbrHistoryHtml(html: string): AbrRecord | null {
-  if (/<title>\s*Invalid ABN/i.test(html)) return { found: false, entityName: null, active: [], gst: [] };
+  if (/<title>\s*(Invalid ABN|ABN not found)/i.test(html)) return { found: false, entityName: null, active: [], gst: [] };
   const table = /<table>[\s\S]*?<caption>[\s\S]*?ABN details[\s\S]*?<\/table>/i.exec(html)?.[0];
   if (!table) return null;
 

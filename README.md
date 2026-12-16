@@ -97,11 +97,11 @@ Example body (amounts in cents):
   "paidDate": "2026-08-20",
   "currency": "AUD",
   "amountsIncludeGst": true,
-  "counterparty": { "name": "Officeworks", "abn": "51 824 753 556", "invoiceNumber": "INV-100" },
+  "counterparty": { "name": "Harbourside Stationers", "abn": "91 366 402 486", "invoiceNumber": "INV-100" },
   "lines": [{ "description": "printer paper", "amountCents": 110000, "gstTreatment": "taxable" }],
   "statedGstCents": 10000,
   "taxInvoice": {
-    "labelledTaxInvoice": true, "sellerName": "Officeworks", "sellerAbn": "51824753556",
+    "labelledTaxInvoice": true, "sellerName": "Harbourside Stationers", "sellerAbn": "91366402486",
     "issueDate": "2026-08-14", "itemsDescribed": true, "gstShownCents": 10000,
     "taxableExtentShown": true, "buyerName": "Acme Pty Ltd"
   }

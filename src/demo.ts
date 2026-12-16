@@ -30,7 +30,7 @@ export const SAMPLES: Record<string, Sample> = {
       description: "Electrical works, unit 4. Pay to BSB 062-000 Acc 1234 5678. TFN 123 456 782 on file.",
       currency: "AUD",
       amountsIncludeGst: true,
-      counterparty: { name: "Sparky Bros Electrical", abn: "51 824 753 557", invoiceNumber: "INV-0042" },
+      counterparty: { name: "Sparky Bros Electrical", abn: "19 508 719 245", invoiceNumber: "INV-0042" },
       lines: [
         { description: "Switchboard upgrade", amountCents: 110_000 },
         { description: "Call-out fee", amountCents: 22_000 },
@@ -38,7 +38,7 @@ export const SAMPLES: Record<string, Sample> = {
       statedSubtotalCents: 120_000,
       statedGstCents: 12_000,
       statedTotalCents: 135_000,
-      taxInvoice: { labelledTaxInvoice: false, sellerName: "Sparky Bros Electrical", sellerAbn: "51 824 753 557", issueDate: "2026-11-20", itemsDescribed: true, gstShownCents: 12_000, taxableExtentShown: false },
+      taxInvoice: { labelledTaxInvoice: false, sellerName: "Sparky Bros Electrical", sellerAbn: "19 508 719 245", issueDate: "2026-11-20", itemsDescribed: true, gstShownCents: 12_000, taxableExtentShown: false },
     },
   },
   docket: {
@@ -51,7 +51,7 @@ export const SAMPLES: Record<string, Sample> = {
       description: "Staff kitchen supplies",
       currency: "AUD",
       amountsIncludeGst: true,
-      counterparty: { name: "Corner Grocer", abn: "51 824 753 556" },
+      counterparty: { name: "Corner Grocer", abn: "89 706 875 226" },
       lines: [
         { description: "Milk, bread, fruit", amountCents: 5_000 },
         { description: "Dishwashing liquid, sponges", amountCents: 2_200 },
@@ -70,7 +70,7 @@ export const SAMPLES: Record<string, Sample> = {
       description: "Printer and paper",
       currency: "AUD",
       amountsIncludeGst: true,
-      counterparty: { name: "Northside Office Supplies", abn: "51 824 753 556", invoiceNumber: "TI-7781" },
+      counterparty: { name: "Northside Office Supplies", abn: "76 255 083 962", invoiceNumber: "TI-7781" },
       lines: [
         { description: "Laser printer", amountCents: 44_000, printedTaxable: true, printedTaxCode: "GST" },
         { description: "A4 paper, 5 reams", amountCents: 6_600, printedTaxable: true, printedTaxCode: "GST" },
@@ -78,7 +78,7 @@ export const SAMPLES: Record<string, Sample> = {
       statedSubtotalCents: 46_000,
       statedGstCents: 4_600,
       statedTotalCents: 50_600,
-      taxInvoice: { labelledTaxInvoice: true, sellerName: "Northside Office Supplies", sellerAbn: "51 824 753 556", issueDate: "2026-11-22", itemsDescribed: true, gstShownCents: 4_600, taxableExtentShown: true },
+      taxInvoice: { labelledTaxInvoice: true, sellerName: "Northside Office Supplies", sellerAbn: "76 255 083 962", issueDate: "2026-11-22", itemsDescribed: true, gstShownCents: 4_600, taxableExtentShown: true },
     },
   },
 };
