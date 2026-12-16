@@ -19,6 +19,20 @@
 import { aiClassificationSchema, CATEGORIES, GST_TREATMENTS, type AiClassification, type TransactionInput } from "./schemas";
 import type { Classified, Finding } from "./rules-engine";
 import { sumCents } from "./money";
+import { safeLog, scrub } from "./redact";
+
+/**
+ * A model API said "too many requests". Not a reason to fall back to a guess: the queue
+ * retries the whole transaction later (nothing has been written yet), with backoff.
+ */
+export class RateLimitedError extends Error {
+  override name = "RateLimitedError";
+  constructor(public model: string, public retryAfterSeconds: number | null) {
+    super(`rate limited by ${model}`);
+  }
+}
+
+const RATE_LIMIT_TEXT = /\b429\b|too many requests|rate.?limit|capacity temporarily exceeded/i;
 
 // Chosen from a live comparison on Workers AI (December 2026); Llama 3.1 8B was retired on 2026-05-30.
 export const CHEAP_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
@@ -44,6 +58,12 @@ export interface AiDeps {
   top: ModelCall;
   cheapModel: string;
   topModel: string;
+  /**
+   * When true (the default), a rate limit on the last tier available throws RateLimitedError so the
+   * queue retries later. The queue sets it false on late attempts, so a long outage ends in the
+   * conservative default and human review rather than the dead-letter queue.
+   */
+  retryOnRateLimit?: boolean;
 }
 
 const SYSTEM_PROMPT = `You classify Australian business transaction lines for GST (A New Tax System (Goods and Services Tax) Act 1999).
@@ -67,10 +87,11 @@ Reply with JSON only: {"lines":[{"index":0,"gstTreatment":"...","category":"..."
 function userPrompt(tx: TransactionInput, indices: number[]): string {
   return JSON.stringify({
     kind: tx.kind,
-    counterparty: tx.counterparty.name,
+    counterparty: scrub(tx.counterparty.name),
     counterpartyHasAbn: Boolean(tx.counterparty.abn),
-    description: tx.description.slice(0, 500),
-    lines: indices.map((i) => ({ index: i, description: tx.lines[i]!.description.slice(0, 300), amountCents: tx.lines[i]!.amountCents })),
+    // Bank details, card numbers and TFNs are removed: classifying GST never needs them.
+    description: scrub(tx.description.slice(0, 500)),
+    lines: indices.map((i) => ({ index: i, description: scrub(tx.lines[i]!.description.slice(0, 300)), amountCents: tx.lines[i]!.amountCents })),
   });
 }
 
@@ -97,10 +118,13 @@ async function attempt(call: ModelCall, model: string, tx: TransactionInput, ind
     const text = await call(model, SYSTEM_PROMPT, userPrompt(tx, indices));
     const parsed = parseClassification(text, indices);
     // Log the shape of the failure, never the transaction itself.
-    if (!parsed) console.warn(JSON.stringify({ event: "ai_unparseable", model, length: text.length, head: text.slice(0, 80) }));
+    if (!parsed) console.warn(safeLog({ event: "ai_unparseable", model, length: text.length, head: text.slice(0, 80) }));
     return parsed;
   } catch (err) {
-    console.warn(JSON.stringify({ event: "ai_call_failed", model, error: err instanceof Error ? err.message.slice(0, 200) : "unknown" }));
+    const message = err instanceof Error ? err.message : String(err);
+    if (err instanceof RateLimitedError) throw err;
+    if (RATE_LIMIT_TEXT.test(message)) throw new RateLimitedError(model, null);
+    console.warn(safeLog({ event: "ai_call_failed", model, error: message.slice(0, 200) }));
     return null;
   }
 }
@@ -119,8 +143,15 @@ export async function classifyWithCascade(tx: TransactionInput, deterministic: R
   let tier: Tier = "default";
   let model: string | null = null;
 
+  const retry = deps.retryOnRateLimit ?? true;
   if (!highValue) {
-    const cheap = await attempt(deps.cheap, deps.cheapModel, tx, unresolved);
+    let cheap: AiClassification | null = null;
+    try {
+      cheap = await attempt(deps.cheap, deps.cheapModel, tx, unresolved);
+    } catch (err) {
+      if (!(err instanceof RateLimitedError)) throw err;
+      console.warn(safeLog({ event: "ai_rate_limited", model: deps.cheapModel, next: "top tier" }));
+    }
     if (cheap && cheap.lines.every((l) => l.confidence >= MIN_CONFIDENCE)) {
       result = cheap;
       tier = "cheap";
@@ -128,7 +159,14 @@ export async function classifyWithCascade(tx: TransactionInput, deterministic: R
     }
   }
   if (!result) {
-    const top = await attempt(deps.top, deps.topModel, tx, unresolved);
+    let top: AiClassification | null = null;
+    try {
+      top = await attempt(deps.top, deps.topModel, tx, unresolved);
+    } catch (err) {
+      if (!(err instanceof RateLimitedError)) throw err;
+      if (retry) throw err;
+      console.warn(safeLog({ event: "ai_rate_limited", model: deps.topModel, next: "conservative default and review" }));
+    }
     if (top) {
       result = top;
       tier = "top";
@@ -198,6 +236,8 @@ export function openRouterCall(apiKey: string, fetchImpl: typeof fetch = fetch):
         model,
         temperature: 0,
         max_tokens: 800,
+        // Route only to providers that do not store or train on prompts (zero data retention).
+        provider: { data_collection: "deny", zdr: true },
         response_format: { type: "json_object" },
         messages: [
           { role: "system", content: system },
@@ -206,6 +246,10 @@ export function openRouterCall(apiKey: string, fetchImpl: typeof fetch = fetch):
       }),
       signal: AbortSignal.timeout(20_000),
     });
+    if (res.status === 429) {
+      const after = Number(res.headers.get("retry-after"));
+      throw new RateLimitedError(model, Number.isFinite(after) && after > 0 ? after : null);
+    }
     if (!res.ok) throw new Error(`OpenRouter HTTP ${res.status}`);
     const body = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
     return body.choices?.[0]?.message?.content ?? "";

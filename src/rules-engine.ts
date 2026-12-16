@@ -4,7 +4,9 @@
 // rules cannot; it never computes or changes an amount.
 
 import { isValidAbn, normalizeAbn } from "./abn";
-import { applyBps, assertCents, divRoundHalfUp, sumCents, type Cents } from "./money";
+import type { SupplierStatus } from "./abr-lookup";
+import { checkDocumentMath, isMixedSupply, statedGst } from "./math-gate";
+import { applyBps, assertCents, divRoundHalfUp, formatCents, sumCents, type Cents } from "./money";
 import type { Category, GstTreatment, PayrollInput, TaxInvoiceInput, TransactionInput } from "./schemas";
 import {
   PAYDAY_SUPER_BUSINESS_DAYS,
@@ -23,6 +25,24 @@ export interface Finding {
   code: string;
   severity: Severity;
   message: string;
+  /** Structured facts behind the finding, e.g. the exact discrepancy for a reviewer. */
+  detail?: Record<string, unknown>;
+}
+
+/** Splits `total` across `weights` in proportion, largest remainder, so the parts sum exactly. */
+export function apportion(total: Cents, weights: readonly Cents[]): Cents[] {
+  const sum = weights.reduce((a, b) => a + b, 0);
+  if (sum === 0) return weights.map(() => 0);
+  const raw = weights.map((w) => (total * w) / sum);
+  const parts = raw.map((r) => Math.floor(r));
+  let left = total - parts.reduce((a, b) => a + b, 0);
+  const order = raw.map((r, i) => [r - Math.floor(r), i] as const).sort((a, b) => b[0] - a[0] || a[1] - b[1]);
+  for (const [, i] of order) {
+    if (left <= 0) break;
+    parts[i] = parts[i]! + 1;
+    left -= 1;
+  }
+  return parts;
 }
 
 // ─────────────────────── GST registration ───────────────────────
@@ -403,7 +423,7 @@ const RULES: ReadonlyArray<{ re: RegExp; treatment: GstTreatment; reason: string
 
 /**
  * Resolves each line's treatment without AI where possible:
- *  1. the client said so;
+ *  1. the client said so, or the document marks the line with a printed GST code;
  *  2. the document's stated GST equals 1/11 (or 1/10) of every line, so all lines are taxable;
  *  3. a conservative keyword rule.
  * Returns null for lines still unknown (the AI tier handles those).
@@ -419,6 +439,13 @@ export function classifyDeterministic(tx: TransactionInput): Array<Classified | 
 
   return tx.lines.map((l) => {
     if (l.gstTreatment) return { gstTreatment: l.gstTreatment, category: l.category, source: "client", confidence: 1, reason: "given by client" };
+    // The document's own per-line GST marking beats any inference from the totals.
+    if (l.printedTaxable === true) {
+      return { gstTreatment: "taxable", category: l.category, source: "rule", confidence: 1, reason: `marked as including GST on the document${l.printedTaxCode ? ` ("${l.printedTaxCode}")` : ""}` };
+    }
+    if (l.printedTaxable === false) {
+      return { gstTreatment: "gst_free", category: l.category, source: "rule", confidence: 0.95, reason: "the document marks its GST lines and this one is not marked" };
+    }
     if (statedMeansAllTaxable) {
       return { gstTreatment: "taxable", category: l.category, source: "rule", confidence: 1, reason: "stated GST is exactly 1/11 of the lines" };
     }
@@ -497,6 +524,8 @@ export function evaluateTransaction(
   classified: ReadonlyArray<Classified>,
   tenant: TenantProfile,
   today: string,
+  /** The supplier's ABR status on the invoice date, when it was looked up. Recorded, so a replay is reproducible. */
+  supplier: SupplierStatus | null = null,
 ): Evaluation {
   const table = tableFor(tx.date);
   const fy = table.fy;
@@ -533,11 +562,46 @@ export function evaluateTransaction(
   if (classified.length !== tx.lines.length) throw new Error("every line needs a classification before evaluation");
 
   // ── GST per line ──
-  const gstLines = computeGst(
+  let gstLines = computeGst(
     tx.lines.map((l, i) => ({ amountCents: l.amountCents, taxable: tenant.gstRegistered || tx.kind === "purchase" ? classified[i]!.gstTreatment === "taxable" : false })),
     tx.amountsIncludeGst,
     tenant.roundingMethod,
   );
+  // Effective treatment per line: the classification, unless a mixed supply's printed GST is apportioned below.
+  const treatment = classified.map((c) => c.gstTreatment);
+
+  // ── Mixed GST supply: use the printed GST, not 1/11 of the total ──
+  // A docket that charges some GST, but not 10% of its subtotal, mixes taxable and GST-free items.
+  // When its lines carry no printed GST codes, nothing says which items are which, so the GST
+  // printed on the document is the figure to use. It is spread across the lines in proportion to
+  // their amounts, so per-line rules (business use, entertainment) still apply to the credit.
+  const printedGst = statedGst(tx);
+  const preliminaryIncl = sumCents(gstLines.map((l) => l.inclCents));
+  const linesMarked = tx.lines.every((l) => l.printedTaxable !== undefined || l.gstTreatment !== undefined);
+  if (
+    tx.kind === "purchase" &&
+    printedGst !== undefined &&
+    !linesMarked &&
+    isMixedSupply(tx, preliminaryIncl) &&
+    sumCents(gstLines.map((l) => l.gstCents)) !== printedGst &&
+    11 * printedGst <= (tx.amountsIncludeGst ? preliminaryIncl : 11 * sumCents(tx.lines.map((l) => l.amountCents)))
+  ) {
+    const shares = apportion(printedGst, tx.lines.map((l) => l.amountCents));
+    gstLines = gstLines.map((_, i) => {
+      const amount = tx.lines[i]!.amountCents;
+      const incl = tx.amountsIncludeGst ? amount : amount + shares[i]!;
+      return { inclCents: incl, gstCents: shares[i]!, exclCents: incl - shares[i]! };
+    });
+    shares.forEach((g, i) => {
+      if (g > 0) treatment[i] = "taxable";
+    });
+    findings.push({
+      code: "MIXED_GST_SUPPLY",
+      severity: "warning",
+      message: `mixed GST supply: the document shows GST of $${formatCents(printedGst)}, not 10% of its subtotal, so the printed GST is used (not 1/11 of the total) and spread across the lines; record per-line GST codes to split it exactly`,
+      detail: { printedGstCents: printedGst, oneEleventhOfTotalCents: divRoundHalfUp(preliminaryIncl, 11) },
+    });
+  }
   // An unregistered business charges no GST on its sales.
   if (tx.kind === "sale" && !tenant.gstRegistered && classified.some((c) => c.gstTreatment === "taxable")) {
     findings.push({ code: "NOT_REGISTERED_NO_GST", severity: "warning", message: "tenant is not registered for GST, so taxable sales carry no GST" });
@@ -546,7 +610,10 @@ export function evaluateTransaction(
   const totalIncl = sumCents(gstLines.map((l) => l.inclCents));
   const totalGst = sumCents(gstLines.map((l) => l.gstCents));
   const totalExcl = sumCents(gstLines.map((l) => l.exclCents));
-  const hasTaxable = classified.some((c) => c.gstTreatment === "taxable");
+  const hasTaxable = treatment.some((t) => t === "taxable");
+
+  // ── Document arithmetic gate: subtotal + GST = total, lines = total, GST rate ──
+  for (const g of checkDocumentMath(tx, totalIncl)) findings.push({ code: g.code, severity: g.severity, message: g.message, detail: { ...g.detail } });
 
   // ── Stated GST vs computed ──
   if (tx.statedGstCents !== undefined && tx.statedGstCents !== totalGst) {
@@ -561,15 +628,57 @@ export function evaluateTransaction(
 
   // ── Purchases: tax invoice, credits, withholding ──
   let invoice: InvoiceCheck | null = null;
+  let supplierBlocksCredit = false;
   let withholding: Withholding = { required: false, amountCents: 0, reason: "not a payment to a supplier" };
   if (tx.kind === "purchase") {
     invoice = checkTaxInvoice(tx.taxInvoice, totalIncl, hasTaxable, table);
     if (!invoice.compliant && hasTaxable) {
       findings.push({ code: "TAX_INVOICE_INCOMPLETE", severity: "warning", message: `GST credit held until a valid tax invoice is held; missing: ${invoice.missing.join("; ")}` });
     }
-    withholding = noAbnWithholding(tx, totalIncl, totalExcl, table);
+    // An ABN the register shows as not active on the invoice date is not a valid ABN quote.
+    const abnNotActive = supplier?.source === "abr" && supplier.activeOnDate === false;
+    withholding = noAbnWithholding(abnNotActive ? { ...tx, counterparty: { ...tx.counterparty, abn: undefined } } : tx, totalIncl, totalExcl, table);
+    if (abnNotActive && withholding.required) withholding = { ...withholding, reason: "supplier's ABN was not active on the invoice date" };
+
+    const supplierAbn = tx.taxInvoice?.sellerAbn ?? tx.counterparty.abn;
+    if (supplier && supplier.source === "abr") {
+      if (abnNotActive) {
+        findings.push({ code: "ABN_NOT_ACTIVE", severity: "error", message: `ABR: ABN ${supplier.abn} was not active on ${supplier.asAt}; GST credit held`, detail: { ...supplier } });
+      } else if (supplier.gstRegisteredOnDate === false && hasTaxable) {
+        findings.push({
+          code: "SUPPLIER_NOT_GST_REGISTERED",
+          severity: "error",
+          message: `ABR: ${supplier.entityName ?? supplier.abn} was not registered for GST on ${supplier.asAt}, so the invoice carries no GST to claim; GST credit held`,
+          detail: { ...supplier },
+        });
+      }
+      supplierBlocksCredit = supplier.activeOnDate === false || supplier.gstRegisteredOnDate === false;
+    } else if (supplier && supplierAbn && hasTaxable) {
+      const format = isValidAbn(supplierAbn) ? "Format Valid" : "Format Invalid";
+      findings.push({
+        code: supplier?.source === "unavailable" ? "ABR_UNAVAILABLE" : "ABR_PENDING",
+        severity: "info",
+        message: supplier?.source === "unavailable" ? `ABR Check: Register Unavailable (${format})` : `ABR Check: Pending API Key (${format})`,
+      });
+    }
+
+    // Hard rule: over $82.50 including GST, a credit needs a document that is a tax invoice and a valid supplier ABN.
+    if (hasTaxable && totalIncl > table.taxInvoice.receiptOnlyUpToCents) {
+      const abnValid = isValidAbn(supplierAbn) && !supplierBlocksCredit;
+      const isTaxInvoice = tx.taxInvoice?.labelledTaxInvoice === true;
+      if (!abnValid || !isTaxInvoice) {
+        const why = [!abnValid && "supplier ABN missing or not valid", !isTaxInvoice && "not identified as a tax invoice"].filter(Boolean).join("; ");
+        findings.push({
+          code: "NON_COMPLIANT_TAX_INVOICE",
+          severity: "error",
+          message: `Non-Compliant Tax Invoice — Hold GST Claim: $${formatCents(totalIncl)} is over $${formatCents(table.taxInvoice.receiptOnlyUpToCents)} (${why})`,
+          detail: { totalInclCents: totalIncl, thresholdCents: table.taxInvoice.receiptOnlyUpToCents, abnValid, isTaxInvoice },
+        });
+        supplierBlocksCredit = true;
+      }
+    }
     if (withholding.required) {
-      findings.push({ code: "NO_ABN_WITHHOLDING", severity: "error", message: `withhold ${withholding.amountCents} cents (47%): ${withholding.reason}` });
+      findings.push({ code: "NO_ABN_WITHHOLDING", severity: "error", message: `withhold $${formatCents(withholding.amountCents)} (47%): ${withholding.reason}`, detail: { amountCents: withholding.amountCents } });
     }
   }
 
@@ -577,14 +686,14 @@ export function evaluateTransaction(
     const c = classified[i]!;
     const businessUse = tx.lines[i]!.businessUsePercent;
     let credit = 0;
-    if (tx.kind === "purchase" && tenant.gstRegistered && c.gstTreatment === "taxable" && (invoice?.compliant ?? true)) {
+    if (tx.kind === "purchase" && tenant.gstRegistered && treatment[i] === "taxable" && (invoice?.compliant ?? true) && !supplierBlocksCredit) {
       // A car's credit is capped at 1/11 of the car limit, then apportioned for business use.
       const creditable = c.category === "motor_vehicle" ? Math.min(a.gstCents, applyCarLimit(a.inclCents, 0, table).maxCreditCents) : a.gstCents;
       credit = divRoundHalfUp(creditable * businessUse, 100);
       if (usesFiftyFifty(c.category, tenant)) credit = divRoundHalfUp(credit, 2);
       else if (isEntertainment(c.category) && !tx.fbtApplies) credit = 0;
     }
-    return { index: i, ...a, gstTreatment: c.gstTreatment, category: c.category, creditClaimableCents: credit, costCents: a.inclCents - credit };
+    return { index: i, ...a, gstTreatment: treatment[i]!, category: c.category, creditClaimableCents: credit, costCents: a.inclCents - credit };
   });
 
   // ── Entertainment / FBT and asset flags ──

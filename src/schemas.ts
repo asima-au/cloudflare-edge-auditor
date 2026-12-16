@@ -36,6 +36,14 @@ export const lineSchema = z
     category: z.enum(CATEGORIES).default("general"),
     /** Business-use share of the line, 0–100. Credits and deductions are limited to it. */
     businessUsePercent: z.number().int().min(0).max(100).default(100),
+    /** The tax code printed beside the line on the document, as printed (e.g. "*", "#", "GST", "FRE"). Kept for the audit trail. */
+    printedTaxCode: z.string().trim().min(1).max(16).optional(),
+    /**
+     * What the printed code means, read from the document's own legend: true when the line is marked as
+     * including GST, false when the document marks GST lines and this one is not marked. Omit when the
+     * document has no per-line marking.
+     */
+    printedTaxable: z.boolean().optional(),
   })
   .strict();
 
@@ -98,6 +106,10 @@ export const transactionSchema = z
     lines: z.array(lineSchema).max(500).default([]),
     /** GST the document says is payable; checked against the engine's figure. */
     statedGstCents: nonNegativeCents.optional(),
+    /** The document's printed subtotal, excluding GST. Checked against the GST and the total. */
+    statedSubtotalCents: nonNegativeCents.optional(),
+    /** The document's printed total, including GST. Checked against the lines and the subtotal plus GST. */
+    statedTotalCents: nonNegativeCents.optional(),
     taxInvoice: taxInvoiceSchema.optional(),
     /** For entertainment: the benefit is subject to FBT (which makes it deductible and its GST creditable). */
     fbtApplies: z.boolean().default(false),

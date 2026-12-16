@@ -31,7 +31,7 @@ class FakeStatement {
 
 export function fakeD1(): D1Database {
   const db = new DatabaseSync(":memory:");
-  for (const file of ["0001_init.sql", "0002_meal_entertainment_method.sql"]) {
+  for (const file of ["0001_init.sql", "0002_meal_entertainment_method.sql", "0003_duplicate_fingerprint.sql"]) {
     db.exec(readFileSync(new URL(`../migrations/${file}`, import.meta.url), "utf8"));
   }
   const d1 = {

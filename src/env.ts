@@ -20,4 +20,6 @@ export interface Env {
   AI_CHEAP_MODEL?: string;
   /** Workers AI model used as the top tier when no OpenRouter key is set. */
   AI_TOP_FALLBACK_MODEL?: string;
+  /** Secret, optional. ABR web services GUID for live ABN and GST checks; without it findings show "ABR Check: Pending API Key". */
+  ABR_GUID?: string;
 }

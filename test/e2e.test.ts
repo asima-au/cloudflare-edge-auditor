@@ -87,7 +87,8 @@ describe("ingestion API", () => {
     await drain();
     const tx = (await (await call(`/v1/transactions/${id}`)).json()) as { needsReview: boolean; findings: Array<{ code: string }> };
     expect(tx.needsReview).toBe(true);
-    expect(tx.findings.map((f) => f.code)).toContain("DUPLICATE_INVOICE");
+    // Same supplier, invoice number, date and total: suspected duplicate, held from the ledger.
+    expect(tx.findings.map((f) => f.code)).toContain("DUPLICATE_SUSPECTED");
   });
 
   it("produces a BAS and a verifiable audit chain", async () => {

@@ -2,12 +2,14 @@
 // transaction already validated at the edge. Processing is idempotent:
 // a redelivered message finds its row and only makes sure the audit record exists.
 
+import { isValidAbn, normalizeAbn } from "./abn";
+import { supplierStatus, type SupplierStatus } from "./abr-lookup";
 import { classifyWithCascade, type AiDeps } from "./ai-auditor";
 import { appendAudit, isConstraintError } from "./audit-trail";
 import { canonicalJson } from "./crypto";
 import type { Env } from "./env";
 import { buildJournal } from "./ledger";
-import { classifyDeterministic, evaluateTransaction, type Classified, type Finding, type MealEntertainmentMethod, type RoundingMethod, type TenantProfile } from "./rules-engine";
+import { ZERO_BAS, classifyDeterministic, evaluateTransaction, type Classified, type Finding, type MealEntertainmentMethod, type RoundingMethod, type TenantProfile } from "./rules-engine";
 import { transactionSchema, type TransactionInput } from "./schemas";
 
 export interface QueueMessage {
@@ -35,7 +37,7 @@ interface TenantRow {
   state_holidays: string;
 }
 
-export async function processMessage(msg: QueueMessage, env: Env, ai: AiDeps, today: string): Promise<ProcessOutcome> {
+export async function processMessage(msg: QueueMessage, env: Env, ai: AiDeps, today: string, fetchImpl?: typeof fetch): Promise<ProcessOutcome> {
   // Messages are re-validated: the queue is a trust boundary too.
   const parsed = transactionSchema.safeParse(msg.tx);
   if (!parsed.success) throw new PermanentError(`invalid transaction in queue: ${parsed.error.message}`);
@@ -71,17 +73,28 @@ export async function processMessage(msg: QueueMessage, env: Env, ai: AiDeps, to
     findings.push(...ai_.findings);
   }
 
+  // Live ABR check of the supplier's ABN, as at the invoice date. Only for purchases with a
+  // well-formed ABN (a bad checksum is already an error); never blocks on the register being down.
+  let supplier: SupplierStatus | null = null;
+  const supplierAbn = tx.taxInvoice?.sellerAbn ?? tx.counterparty.abn;
+  if (tx.kind === "purchase" && supplierAbn && isValidAbn(supplierAbn)) {
+    supplier = await supplierStatus(supplierAbn, tx.taxInvoice?.issueDate ?? tx.date, { guid: env.ABR_GUID, cache: env.CACHE, fetchImpl });
+  }
+
   let ev;
   try {
-    ev = evaluateTransaction(tx, classified, profile, today);
+    ev = evaluateTransaction(tx, classified, profile, today, supplier);
   } catch (err) {
     // e.g. a date outside the financial years the tax tables cover.
     throw new PermanentError(err instanceof Error ? err.message : String(err));
   }
   findings.push(...ev.findings);
-  findings.push(...(await duplicateFindings(env, msg.tenantId, tx, ev.totals.inclCents)));
+  const dup = await duplicateCheck(env, msg.tenantId, tx, ev.totals.inclCents);
+  findings.push(...dup.findings);
 
-  const journal = buildJournal(tx, ev);
+  // A suspected duplicate never reaches the ledger or the BAS: it is stored, held and reviewed.
+  const held = dup.hold;
+  const journal = held ? [] : buildJournal(tx, ev);
   if (findings.some((f) => f.severity === "error")) needsReview = true;
 
   const accrualDate = tx.kind === "payroll" ? tx.payroll!.payday : tx.paidDate && tx.paidDate < tx.date ? tx.paidDate : tx.date;
@@ -95,26 +108,29 @@ export async function processMessage(msg: QueueMessage, env: Env, ai: AiDeps, to
     classification: classified.map((c, i) => ({ index: i, ...c })),
     ai: { tier: aiTier, model: aiModel },
     evaluation: { fy: ev.fy, totals: ev.totals, bas: ev.bas, invoice: ev.invoice, withholding: ev.withholding, super: ev.superResult, lines: ev.lines },
+    supplier,
     findings,
     journal,
     needsReview,
+    held,
   };
   const recordJson = canonicalJson(record);
-  const b = ev.bas;
+  const b = held ? ZERO_BAS : ev.bas;
 
   const stmts: D1PreparedStatement[] = [
     env.DB.prepare(
       `INSERT INTO transactions (id, tenant_id, idempotency_key, payload_hash, kind, tx_date, accrual_date, cash_date,
         counterparty_name, counterparty_abn, invoice_number, total_incl_cents, gst_cents, credit_cents, withholding_cents,
         g1_cents, g2_cents, g3_cents, g4_cents, g10_cents, g11_cents, gst_1a_cents, gst_1b_cents, w1_cents, w2_cents, w4_cents,
-        status, needs_review, ai_tier, ai_model, record_json, received_at, processed_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        status, needs_review, ai_tier, ai_model, record_json, received_at, processed_at, invoice_number_norm, dup_fingerprint, held)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     ).bind(
       msg.txId, msg.tenantId, msg.idempotencyKey, msg.payloadHash, tx.kind, tx.date, accrualDate, cashDate,
       tx.counterparty.name, tx.counterparty.abn?.replace(/[\s-]/g, "") ?? null, tx.counterparty.invoiceNumber ?? null,
-      ev.sign * ev.totals.inclCents, ev.sign * ev.totals.gstCents, ev.sign * ev.totals.creditClaimableCents, ev.withholding.amountCents,
+      ev.sign * ev.totals.inclCents, ev.sign * ev.totals.gstCents, held ? 0 : ev.sign * ev.totals.creditClaimableCents, held ? 0 : ev.withholding.amountCents,
       b.g1, b.g2, b.g3, b.g4, b.g10, b.g11, b.gst1a, b.gst1b, b.w1, b.w2, b.w4,
       needsReview ? "needs_review" : "processed", needsReview ? 1 : 0, aiTier, aiModel, recordJson, msg.receivedAt, new Date().toISOString(),
+      dup.invoiceNumberNorm, dup.fingerprint, held ? 1 : 0,
     ),
     ...journal.map((j, i) =>
       env.DB.prepare("INSERT INTO journal_lines (tx_id, tenant_id, line_no, account, debit_cents, credit_cents, memo) VALUES (?,?,?,?,?,?,?)")
@@ -172,22 +188,86 @@ async function finishExisting(env: Env, msg: QueueMessage, row: ExistingRow): Pr
   return "duplicate";
 }
 
-async function duplicateFindings(env: Env, tenantId: string, tx: TransactionInput, totalIncl: number): Promise<Finding[]> {
-  if (tx.kind === "payroll") return [];
-  const abn = tx.counterparty.abn?.replace(/[\s-]/g, "");
-  if (abn && tx.counterparty.invoiceNumber) {
-    const dup = await env.DB.prepare("SELECT id FROM transactions WHERE tenant_id = ? AND kind = ? AND counterparty_abn = ? AND invoice_number = ? LIMIT 1")
-      .bind(tenantId, tx.kind, abn, tx.counterparty.invoiceNumber)
+/**
+ * Invoice numbers as printed vary ("INV-00123", "inv 123", "#123"): uppercase, keep letters and
+ * digits, drop an INV/INVOICE prefix and leading zeros. Null when nothing is left.
+ */
+export function normalizeInvoiceNumber(raw: string | undefined): string | null {
+  if (!raw) return null;
+  let s = raw.toUpperCase().replace(/[^A-Z0-9]/g, "");
+  s = s.replace(/^(TAXINVOICE|INVOICE|INV)(?=\d)/, "").replace(/^0+(?=\d)/, "");
+  return s.length ? s : null;
+}
+
+/** Supplier ABN | normalised invoice number | invoice date | exact total in cents. */
+export function duplicateFingerprint(abn: string, invoiceNumberNorm: string | null, date: string, totalInclCents: number): string {
+  return `${abn}|${invoiceNumberNorm ?? ""}|${date}|${Math.abs(totalInclCents)}`;
+}
+
+interface DuplicateCheck {
+  findings: Finding[];
+  /** Hold the transaction out of the ledger and the BAS until a person decides. */
+  hold: boolean;
+  invoiceNumberNorm: string | null;
+  fingerprint: string | null;
+}
+
+async function duplicateCheck(env: Env, tenantId: string, tx: TransactionInput, totalIncl: number): Promise<DuplicateCheck> {
+  if (tx.kind === "payroll") return { findings: [], hold: false, invoiceNumberNorm: null, fingerprint: null };
+  const rawAbn = tx.taxInvoice?.sellerAbn ?? tx.counterparty.abn;
+  const abn = rawAbn && isValidAbn(rawAbn) ? normalizeAbn(rawAbn) : null;
+  const norm = normalizeInvoiceNumber(tx.counterparty.invoiceNumber);
+  const fingerprint = abn ? duplicateFingerprint(abn, norm, tx.date, totalIncl) : null;
+  const result: DuplicateCheck = { findings: [], hold: false, invoiceNumberNorm: norm, fingerprint };
+
+  if (abn) {
+    // 1. Exact composite key: same supplier, invoice number, date and total.
+    let match = await env.DB.prepare("SELECT id FROM transactions WHERE tenant_id = ? AND kind = ? AND dup_fingerprint = ? LIMIT 1")
+      .bind(tenantId, tx.kind, fingerprint)
       .first<{ id: string }>();
-    if (dup) return [{ code: "DUPLICATE_INVOICE", severity: "error", message: `invoice ${tx.counterparty.invoiceNumber} from ABN ${abn} was already recorded as ${dup.id}` }];
+    // 2. No invoice number (a parking ticket, a till receipt): same ABN and exact total within a day.
+    if (!match && !norm) {
+      match = await env.DB.prepare(
+        `SELECT id FROM transactions WHERE tenant_id = ? AND kind = ? AND counterparty_abn = ? AND invoice_number_norm IS NULL
+           AND ABS(total_incl_cents) = ? AND tx_date BETWEEN date(?, '-1 day') AND date(?, '+1 day') LIMIT 1`,
+      )
+        .bind(tenantId, tx.kind, abn, Math.abs(totalIncl), tx.date, tx.date)
+        .first<{ id: string }>();
+    }
+    if (match) {
+      result.hold = true;
+      result.findings.push({
+        code: "DUPLICATE_SUSPECTED",
+        severity: "error",
+        message: norm
+          ? `same supplier ABN, invoice number, date and total as ${match.id}; held out of the ledger and BAS until reviewed`
+          : `no invoice number, and the same supplier ABN and total within a day as ${match.id}; held out of the ledger and BAS until reviewed`,
+        detail: { matchedTxId: match.id, fingerprint },
+      });
+      return result;
+    }
+    // 3. Same invoice number from the same supplier, but a different date or total: reused or amended.
+    if (norm) {
+      const reused = await env.DB.prepare(
+        "SELECT id FROM transactions WHERE tenant_id = ? AND kind = ? AND counterparty_abn = ? AND (invoice_number_norm = ? OR invoice_number = ?) LIMIT 1",
+      )
+        .bind(tenantId, tx.kind, abn, norm, tx.counterparty.invoiceNumber ?? "")
+        .first<{ id: string }>();
+      if (reused) {
+        result.findings.push({ code: "DUPLICATE_INVOICE", severity: "error", message: `invoice ${tx.counterparty.invoiceNumber} from ABN ${abn} was already recorded as ${reused.id} with a different date or total` });
+        return result;
+      }
+    }
   }
+  // 4. Softer signal: same counterparty name and amount within 7 days.
   const near = await env.DB.prepare(
     `SELECT id FROM transactions WHERE tenant_id = ? AND kind = ? AND counterparty_name = ? AND ABS(total_incl_cents) = ?
        AND tx_date BETWEEN date(?, '-7 days') AND date(?, '+7 days') LIMIT 1`,
   )
-    .bind(tenantId, tx.kind, tx.counterparty.name, totalIncl, tx.date, tx.date)
+    .bind(tenantId, tx.kind, tx.counterparty.name, Math.abs(totalIncl), tx.date, tx.date)
     .first<{ id: string }>();
-  return near ? [{ code: "POSSIBLE_DUPLICATE", severity: "warning", message: `same counterparty and amount within 7 days as ${near.id}` }] : [];
+  if (near) result.findings.push({ code: "POSSIBLE_DUPLICATE", severity: "warning", message: `same counterparty and amount within 7 days as ${near.id}` });
+  return result;
 }
 
 function dedupeFindings(findings: Finding[]): Finding[] {

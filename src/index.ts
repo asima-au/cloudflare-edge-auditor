@@ -10,6 +10,9 @@ import { canonicalJson, deterministicId, sha256Hex } from "./crypto";
 import type { Env } from "./env";
 import { wholeDollars } from "./money";
 import { PermanentError, backoffSeconds, processMessage, type QueueMessage } from "./pipeline";
+import { RateLimitedError } from "./ai-auditor";
+import { safeLog } from "./redact";
+import { LANDING_HTML, runDemo } from "./demo";
 import { basDueDate, basObligations } from "./rules-engine";
 import { basQuerySchema, batchSchema, formatZodError, transactionSchema } from "./schemas";
 import { authenticate, verifyWebhook, withinRateLimit } from "./security";
@@ -18,6 +21,8 @@ import { financialYearOf } from "./tax-tables";
 export type { QueueMessage } from "./pipeline";
 
 const MAX_BODY_BYTES = 64 * 1024;
+/** Queue attempts that wait out a model's rate limit before falling back to review (max_retries is 6). */
+const RATE_LIMIT_RETRY_ATTEMPTS = 4;
 const MAX_BATCH_BODY_BYTES = 1024 * 1024;
 const IDEMPOTENCY_TTL_SECONDS = 86_400;
 
@@ -27,7 +32,7 @@ export default {
       return await route(request, env, ctx);
     } catch (err) {
       if (err instanceof HttpError) return json({ error: err.message, ...(err.details ? { details: err.details } : {}) }, err.status);
-      console.error(JSON.stringify({ level: "error", msg: "unhandled", error: err instanceof Error ? err.message : String(err) }));
+      console.error(safeLog({ level: "error", msg: "unhandled", error: err instanceof Error ? err.message : String(err) }));
       return json({ error: "internal error" }, 500);
     }
   },
@@ -39,8 +44,10 @@ export default {
     await Promise.all(
       batch.messages.map(async (m) => {
         try {
-          const outcome = await processMessage(m.body, env, ai, today);
-          console.log(JSON.stringify({ level: "info", msg: "processed", tx: m.body.txId, tenant: m.body.tenantId, outcome, attempts: m.attempts }));
+          // On late attempts a rate-limited model no longer delays the transaction: it gets the
+          // conservative default and goes to review instead of the dead-letter queue.
+          const outcome = await processMessage(m.body, env, { ...ai, retryOnRateLimit: m.attempts < RATE_LIMIT_RETRY_ATTEMPTS }, today);
+          console.log(safeLog({ level: "info", msg: "processed", tx: m.body.txId, tenant: m.body.tenantId, outcome, attempts: m.attempts }));
           m.ack();
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
@@ -48,8 +55,11 @@ export default {
             await recordDeadLetter(env, m.body, message, m.attempts);
             m.ack();
           } else {
-            console.warn(JSON.stringify({ level: "warn", msg: "retrying", tx: m.body.txId, attempts: m.attempts, error: message }));
-            m.retry({ delaySeconds: backoffSeconds(m.attempts) });
+            // Exponential backoff with jitter; a model's Retry-After is honoured when it is longer.
+            const retryAfter = err instanceof RateLimitedError ? (err.retryAfterSeconds ?? 0) : 0;
+            const delaySeconds = Math.min(900, Math.max(backoffSeconds(m.attempts), retryAfter));
+            console.warn(safeLog({ level: "warn", msg: err instanceof RateLimitedError ? "rate limited, retrying" : "retrying", tx: m.body.txId, attempts: m.attempts, delaySeconds, error: message }));
+            m.retry({ delaySeconds });
           }
         }
       }),
@@ -70,6 +80,28 @@ async function route(request: Request, env: Env, ctx: ExecutionContext): Promise
   const { pathname } = url;
 
   if (pathname === "/health") return json({ ok: true }, 200);
+
+  // Public demo: built-in samples only, nothing stored, no model or register calls.
+  if (pathname === "/" && request.method === "GET") {
+    return new Response(LANDING_HTML, {
+      headers: {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "public, max-age=300",
+        "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+      },
+    });
+  }
+  if (pathname === "/demo/audit") {
+    if (request.method !== "POST") throw new HttpError(405, "use POST");
+    const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
+    if (!(await withinRateLimit(env, `demo:${ip}`))) throw new HttpError(429, "rate limit exceeded");
+    const body = parseJson(await readBody(request, 1024)) as { sample?: unknown };
+    const result = typeof body?.sample === "string" ? runDemo(body.sample, Boolean(env.ABR_GUID)) : null;
+    if (!result) throw new HttpError(404, "unknown sample");
+    return json(result, 200);
+  }
 
   if (pathname === "/v1/webhooks/transactions") {
     if (request.method !== "POST") throw new HttpError(405, "use POST");
@@ -95,6 +127,7 @@ async function route(request: Request, env: Env, ctx: ExecutionContext): Promise
   }
   const txMatch = /^\/v1\/transactions\/([0-9a-f-]{36})$/.exec(pathname);
   if (txMatch && request.method === "GET") return getTransaction(env, tenantId, txMatch[1]!);
+  if (pathname === "/v1/review" && request.method === "GET") return getReviewQueue(env, tenantId, url);
   if (pathname === "/v1/bas" && request.method === "GET") return getBas(env, tenantId, url);
   if (pathname === "/v1/obligations" && request.method === "GET") return getObligations(env, tenantId);
   if (pathname === "/v1/audit/verify" && request.method === "GET") {
@@ -206,18 +239,49 @@ function chunkBySize(msgs: QueueMessage[], maxCount: number, maxBytes: number): 
 
 async function getTransaction(env: Env, tenantId: string, id: string): Promise<Response> {
   // tenant_id in every WHERE clause: a key can only ever read its own tenant's rows.
-  const row = await env.DB.prepare("SELECT id, status, needs_review, ai_tier, ai_model, record_json, received_at, processed_at FROM transactions WHERE tenant_id = ? AND id = ?")
+  const row = await env.DB.prepare("SELECT id, status, needs_review, held, ai_tier, ai_model, record_json, received_at, processed_at FROM transactions WHERE tenant_id = ? AND id = ?")
     .bind(tenantId, id)
-    .first<{ id: string; status: string; needs_review: number; ai_tier: string; ai_model: string | null; record_json: string; received_at: string; processed_at: string }>();
+    .first<{ id: string; status: string; needs_review: number; held: number; ai_tier: string; ai_model: string | null; record_json: string; received_at: string; processed_at: string }>();
   if (row) {
     const record = JSON.parse(row.record_json) as Record<string, unknown>;
-    return json({ id: row.id, status: row.status, needsReview: row.needs_review === 1, ai: { tier: row.ai_tier, model: row.ai_model }, receivedAt: row.received_at, processedAt: row.processed_at, findings: record.findings, evaluation: record.evaluation, journal: record.journal, classification: record.classification }, 200);
+    return json({ id: row.id, status: row.status, needsReview: row.needs_review === 1, heldFromLedger: row.held === 1, supplier: record.supplier ?? null, ai: { tier: row.ai_tier, model: row.ai_model }, receivedAt: row.received_at, processedAt: row.processed_at, findings: record.findings, evaluation: record.evaluation, journal: record.journal, classification: record.classification }, 200);
   }
   const dead = await env.DB.prepare("SELECT error, created_at FROM dead_letters WHERE tenant_id = ? AND tx_id = ? ORDER BY created_at DESC LIMIT 1")
     .bind(tenantId, id)
     .first<{ error: string; created_at: string }>();
   if (dead) return json({ id, status: "failed", error: dead.error, failedAt: dead.created_at }, 200);
   return json({ id, status: "pending" }, 200);
+}
+
+/**
+ * The needs-review queue: every transaction held back from auto-approval, newest first, with the
+ * findings that held it and their exact discrepancies (`detail`).
+ */
+async function getReviewQueue(env: Env, tenantId: string, url: URL): Promise<Response> {
+  const limit = Math.min(200, Math.max(1, Number(url.searchParams.get("limit") ?? "50") || 50));
+  const { results } = await env.DB.prepare(
+    `SELECT id, kind, tx_date, counterparty_name, invoice_number, total_incl_cents, held, record_json, received_at
+       FROM transactions WHERE tenant_id = ? AND needs_review = 1 ORDER BY received_at DESC LIMIT ?`,
+  )
+    .bind(tenantId, limit)
+    .all<{ id: string; kind: string; tx_date: string; counterparty_name: string; invoice_number: string | null; total_incl_cents: number; held: number; record_json: string; received_at: string }>();
+  const items = results.map((r) => {
+    const record = JSON.parse(r.record_json) as { findings?: Array<{ severity: string }> };
+    return {
+      id: r.id,
+      status: "NEEDS_HUMAN_REVIEW",
+      kind: r.kind,
+      date: r.tx_date,
+      counterparty: r.counterparty_name,
+      invoiceNumber: r.invoice_number,
+      totalInclCents: r.total_incl_cents,
+      // Held: kept out of the ledger and the BAS entirely (a suspected duplicate).
+      heldFromLedger: r.held === 1,
+      receivedAt: r.received_at,
+      reasons: (record.findings ?? []).filter((f) => f.severity !== "info"),
+    };
+  });
+  return json({ count: items.length, items }, 200);
 }
 
 interface TenantSettings {
@@ -326,7 +390,7 @@ async function getObligations(env: Env, tenantId: string): Promise<Response> {
 // ───────────────────────────── Dead letters ─────────────────────────────
 
 async function recordDeadLetter(env: Env, msg: QueueMessage, error: string, attempts: number): Promise<void> {
-  console.error(JSON.stringify({ level: "error", msg: "dead letter", tx: msg.txId, tenant: msg.tenantId, attempts, error }));
+  console.error(safeLog({ level: "error", msg: "dead letter", tx: msg.txId, tenant: msg.tenantId, attempts, error }));
   await env.DB.prepare("INSERT INTO dead_letters (tx_id, tenant_id, idempotency_key, error, attempts, payload_json, created_at) VALUES (?,?,?,?,?,?,?)")
     .bind(msg.txId, msg.tenantId, msg.idempotencyKey, error.slice(0, 2000), attempts, JSON.stringify(msg), new Date().toISOString())
     .run();
