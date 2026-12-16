@@ -4,7 +4,8 @@
 
 import { describe, expect, it } from "vitest";
 import worker from "../src/index";
-import { parseAbrXml, statusOn, supplierStatus, type SupplierStatus } from "../src/abr-lookup";
+import { readFileSync } from "node:fs";
+import { parseAbrHistoryHtml, parseAbrXml, PUBLIC_LOOKUP_USER_AGENT, statusOn, supplierStatus, type SupplierStatus } from "../src/abr-lookup";
 import { classifyWithCascade, openRouterCall, RateLimitedError, type AiDeps } from "../src/ai-auditor";
 import { runDemo } from "../src/demo";
 import { checkDocumentMath } from "../src/math-gate";
@@ -178,8 +179,78 @@ describe("live ABR check", () => {
 
     const down = await supplierStatus(VALID_ABN, "2026-08-01", { guid: "g", cache: fakeKV(), fetchImpl: (async () => { throw new Error("timeout"); }) as unknown as typeof fetch });
     expect(down).toMatchObject({ source: "unavailable", activeOnDate: null });
-    const noKey = await supplierStatus(VALID_ABN, "2026-08-01", { guid: undefined, cache: fakeKV() });
+    const noKey = await supplierStatus(VALID_ABN, "2026-08-01", { guid: undefined, publicLookup: false, cache: fakeKV() });
     expect(noKey).toMatchObject({ source: "not_configured", activeOnDate: null });
+  });
+
+  describe("public ABN Lookup fallback (no GUID)", () => {
+    // Real pages saved from abr.business.gov.au, trimmed to the ABN details table.
+    const TELSTRA = readFileSync(new URL("./fixtures/abn-history-telstra.html", import.meta.url), "utf8");
+    const INVALID = readFileSync(new URL("./fixtures/abn-invalid.html", import.meta.url), "utf8");
+    // The same page for a supplier that left GST, then had its ABN cancelled.
+    const CANCELLED = TELSTRA.replace("TELSTRA CORPORATION LIMITED", "DODGY SUBBIES PTY LTD")
+      .replace(/(<td>Active<\/td>\s*<td>01&nbsp;Nov&nbsp;1999<\/td>\s*<td>)\(current\)/, "$130&nbsp;Sep&nbsp;2026</td></tr><tr><td>Cancelled</td><td>01&nbsp;Oct&nbsp;2026</td><td>(current)")
+      .replace(/(<td>Registered<\/td>\s*<td>01&nbsp;Jul&nbsp;2000<\/td>\s*<td>)\(current\)/, "$130&nbsp;Jun&nbsp;2026");
+
+    it("reads status and GST periods from the real page", () => {
+      const rec = parseAbrHistoryHtml(TELSTRA)!;
+      expect(rec).toMatchObject({ found: true, entityName: "TELSTRA CORPORATION LIMITED" });
+      expect(rec.active).toEqual([{ from: "1999-11-01", to: null }]);
+      expect(rec.gst).toEqual([{ from: "2000-07-01", to: null }]);
+      expect(statusOn("33051775556", rec, "2026-12-10")).toMatchObject({ activeOnDate: true, gstRegisteredOnDate: true });
+      expect(statusOn("33051775556", rec, "2000-06-30")).toMatchObject({ activeOnDate: true, gstRegisteredOnDate: false });
+    });
+
+    it("answers as at the invoice date for a cancelled, deregistered supplier", () => {
+      const rec = parseAbrHistoryHtml(CANCELLED)!;
+      expect(rec.entityName).toBe("DODGY SUBBIES PTY LTD");
+      expect(statusOn(VALID_ABN, rec, "2026-05-01")).toMatchObject({ activeOnDate: true, gstRegisteredOnDate: true });
+      expect(statusOn(VALID_ABN, rec, "2026-08-01")).toMatchObject({ activeOnDate: true, gstRegisteredOnDate: false });
+      expect(statusOn(VALID_ABN, rec, "2026-11-01")).toMatchObject({ activeOnDate: false, gstRegisteredOnDate: false });
+    });
+
+    it("only says 'not found' when the page says Invalid ABN; anything unexpected is unavailable", () => {
+      expect(parseAbrHistoryHtml(INVALID)).toEqual({ found: false, entityName: null, active: [], gst: [] });
+      expect(parseAbrHistoryHtml("<html><title>Just a moment...</title></html>")).toBeNull();
+      expect(parseAbrHistoryHtml(TELSTRA.replace(/ABN Status/, "Status of ABN"))).toBeNull();
+      expect(parseAbrHistoryHtml(TELSTRA.replace(/(<td>Active<\/td>\s*<td>)01&nbsp;Nov&nbsp;1999/, "$1sometime in 1999"))).toBeNull();
+    });
+
+    it("fetches the history page once, identifies itself, caches, and never throws", async () => {
+      const cache = fakeKV();
+      const calls: { url: string; ua: string | null }[] = [];
+      const fetchImpl = (async (u: string, init?: RequestInit) => {
+        calls.push({ url: u, ua: new Headers(init?.headers).get("user-agent") });
+        return new Response(CANCELLED, { status: 200 });
+      }) as unknown as typeof fetch;
+      const s1 = await supplierStatus("51 824 753 556", "2026-08-01", { guid: undefined, cache, fetchImpl });
+      const s2 = await supplierStatus(VALID_ABN, "2026-11-01", { guid: undefined, cache, fetchImpl });
+      expect(calls).toEqual([{ url: `https://abr.business.gov.au/AbnHistory/View?id=${VALID_ABN}`, ua: PUBLIC_LOOKUP_USER_AGENT }]);
+      expect(s1).toMatchObject({ source: "abr", via: "public_lookup", activeOnDate: true, gstRegisteredOnDate: false, entityName: "DODGY SUBBIES PTY LTD" });
+      expect(s2).toMatchObject({ source: "abr", via: "public_lookup", activeOnDate: false });
+
+      const page = (body: string, status = 200) => (async () => new Response(body, { status })) as unknown as typeof fetch;
+      const blocked = await supplierStatus(VALID_ABN, "2026-08-01", { guid: undefined, cache: fakeKV(), fetchImpl: page("<html>Just a moment...</html>") });
+      expect(blocked).toMatchObject({ source: "unavailable", activeOnDate: null });
+      const err = await supplierStatus(VALID_ABN, "2026-08-01", { guid: undefined, cache: fakeKV(), fetchImpl: page("", 503) });
+      expect(err).toMatchObject({ source: "unavailable" });
+      const unknownAbn = await supplierStatus(VALID_ABN, "2026-08-01", { guid: undefined, cache: fakeKV(), fetchImpl: page(INVALID) });
+      expect(unknownAbn).toMatchObject({ source: "abr", activeOnDate: false });
+    });
+
+    it("prefers the GUID web service when a GUID is set", async () => {
+      const urls: string[] = [];
+      const fetchImpl = (async (u: string) => { urls.push(u); return new Response(CANCELLED_AND_DEREGISTERED); }) as unknown as typeof fetch;
+      const s = await supplierStatus(VALID_ABN, "2026-05-01", { guid: "g", cache: fakeKV(), fetchImpl });
+      expect(urls[0]).toContain("AbrXmlSearch.asmx");
+      expect(s.via).toBe("web_services");
+    });
+
+    it("a cancelled supplier on the public page blocks the credit and triggers withholding", () => {
+      const ev = evaluate({}, statusOn(VALID_ABN, parseAbrHistoryHtml(CANCELLED)!, "2026-11-01"));
+      expect(ev.findings.map((f) => f.code)).toContain("ABN_NOT_ACTIVE");
+      expect(ev.totals.creditClaimableCents).toBe(0);
+    });
   });
 
   it("labels a passing check as public ABN Lookup data, not an endorsement", () => {

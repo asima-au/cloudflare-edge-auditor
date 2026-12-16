@@ -78,7 +78,7 @@ export async function processMessage(msg: QueueMessage, env: Env, ai: AiDeps, to
   let supplier: SupplierStatus | null = null;
   const supplierAbn = tx.taxInvoice?.sellerAbn ?? tx.counterparty.abn;
   if (tx.kind === "purchase" && supplierAbn && isValidAbn(supplierAbn)) {
-    supplier = await supplierStatus(supplierAbn, tx.taxInvoice?.issueDate ?? tx.date, { guid: env.ABR_GUID, cache: env.CACHE, fetchImpl });
+    supplier = await supplierStatus(supplierAbn, tx.taxInvoice?.issueDate ?? tx.date, { guid: env.ABR_GUID, publicLookup: env.ABR_PUBLIC_LOOKUP !== "off", cache: env.CACHE, fetchImpl });
   }
 
   let ev;

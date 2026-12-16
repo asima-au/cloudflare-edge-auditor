@@ -109,6 +109,8 @@ export function fakeEnv(overrides: Partial<Env> = {}) {
     AI: { run: async () => ({ response: "not json" }) } as unknown as Ai,
     RATE_LIMITER: { limit: async () => ({ success: true }) } as unknown as RateLimit,
     WEBHOOK_MASTER_KEY: "test-master-key",
+    // Unit tests never reach the real ABN Lookup site.
+    ABR_PUBLIC_LOOKUP: "off",
     ...overrides,
   };
   return env as Env & { INGEST: Queue<QueueMessage> & { sent: QueueMessage[] }; AUDIT: R2Bucket & { store: Map<string, string> } };

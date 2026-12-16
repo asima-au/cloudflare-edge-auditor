@@ -3,7 +3,7 @@
 [![Tests](https://github.com/asima-au/cloudflare-edge-auditor/actions/workflows/test.yml/badge.svg)](https://github.com/asima-au/cloudflare-edge-auditor/actions/workflows/test.yml)
 
 > **Status:** deployed and tested live on Cloudflare (10 and 16 December 2026,
-> test instance; [results below](#live-test-10-december-2026)). 98 automated
+> test instance; [results below](#live-test-10-december-2026)). 104 automated
 > tests pass in CI. Not yet in production use with real client data. This is not
 > tax advice: the statutory figures are sourced from the ATO (see below), but
 > check them with a registered tax agent before relying on any output.
@@ -44,7 +44,7 @@ conservative default and review instead, so a long rate limit never dead-letters
 | --- | --- |
 | `src/rules-engine.ts` | Pure, deterministic tax rules: GST registration, rounding (invoice/supply), printed per-line GST codes, mixed GST supplies, tax-invoice elements and the $82.50 rule, no-ABN withholding, BAS labels and due dates, entertainment/FBT, car limit, instant asset write-off, SG and Payday Super, resident income tax |
 | `src/math-gate.ts` | Arithmetic gate on the document's printed figures: subtotal + GST = total (±2c), lines = total (±2c), GST = 10% of the subtotal on a fully taxable document (±5c), GST ≤ 1/11 of the total. Integer cents, no model |
-| `src/abr-lookup.ts` | Live ABR check: ABN active and GST-registered on the invoice date (historical search), cached 24 h in KV |
+| `src/abr-lookup.ts` | Live ABR check: ABN active and GST-registered on the invoice date (historical search via the GUID web service, or the public ABN Lookup history page without one), cached 24 h in KV |
 | `src/redact.ts` | Scrubs BSBs, account numbers, card numbers and TFNs from model prompts and log lines |
 | `src/demo.ts` | Public demo page and built-in samples (no storage, no model or register calls) |
 | `src/tax-tables.ts` | Every statutory figure, by financial year, with its ATO source |
@@ -67,7 +67,7 @@ conservative default and review instead, so a long rate limit never dead-letters
 - **AI containment**: the model chooses from fixed enums, its JSON is schema-checked, it cannot override a client- or rule-given treatment, and the transaction text is passed as data.
 - **Never trust extracted maths**: whatever extracted the document's subtotal, GST and total, `math-gate.ts` re-checks them in integer cents. A failure is an error finding with the exact discrepancy in `detail` (`expectedCents`, `actualCents`, `differenceCents`, `toleranceCents`), and the transaction goes to `GET /v1/review` instead of being auto-approved.
 - **Mixed GST supplies**: a docket whose GST is not 0 and not 10% of its subtotal mixes taxable and GST-free items. Lines with printed GST codes (`printedTaxable`, `printedTaxCode`) are classified from them; without codes, the printed GST is used (spread across the lines) rather than 1/11 of the total.
-- **Tax invoices over $82.50**: a GST credit is held (`NON_COMPLIANT_TAX_INVOICE`, an error) unless the document is identified as a tax invoice and the supplier's ABN is valid. With `ABR_GUID` set, "valid" also means active and registered for GST on the invoice date, from the ABR's history; a cancelled ABN is treated as no ABN (47% withholding), and an unregistered supplier's "GST" is never claimed at any amount. A passing check is reported as `Verified via public ABN Lookup data`; without the GUID, findings show `ABR Check: Pending API Key (Format Valid)`. The GUID is free and read-only: it registers no business and creates no tax obligation.
+- **Tax invoices over $82.50**: a GST credit is held (`NON_COMPLIANT_TAX_INVOICE`, an error) unless the document is identified as a tax invoice and the supplier's ABN is valid. "Valid" also means active and registered for GST on the invoice date, from the ABR's history (the GUID web service when `ABR_GUID` is set, otherwise the public ABN Lookup history page); a cancelled ABN is treated as no ABN (47% withholding), and an unregistered supplier's "GST" is never claimed at any amount. A passing check is reported as `Verified via public ABN Lookup data`; if neither source can be read, findings show `ABR Check: Register Unavailable (Format Valid)`, and with the fallback switched off and no GUID, `ABR Check: Pending API Key (Format Valid)`. The GUID is free and read-only: it registers no business and creates no tax obligation.
 - **Duplicates before the ledger**: a fingerprint of supplier ABN, normalised invoice number, invoice date and exact total; with no invoice number, ABN and exact total within a day. A match is `DUPLICATE_SUSPECTED` and the transaction is stored but held: no journal lines, no BAS amounts, until reviewed.
 - **Privacy**: model prompts and log lines are scrubbed of BSBs, account numbers, card numbers and TFNs (ABNs are kept). OpenRouter calls ask for `provider: { data_collection: "deny", zdr: true }`, so they route only to providers that do not store or train on prompts. Workers AI does not train on customer data.
 
@@ -174,7 +174,7 @@ Run live through the real queue on the same instance:
 | --- | --- |
 | Same invoice sent twice (number written `INV-x`, then `inv x`) | Second one `DUPLICATE_SUSPECTED`, held: 0 journal lines, not in the BAS, top of `/v1/review` |
 | Printed total $363 against a $300 subtotal + $30 GST | `DOC_TOTAL_MISMATCH` (out by $33.00) and `DOC_LINES_TOTAL_MISMATCH`, sent to review with the cents in `detail` |
-| No ABR GUID set | `ABR Check: Pending API Key (Format Valid)`, nothing fails |
+| No ABR GUID set | Public ABN Lookup fallback: real invoice through the queue, Telstra's ABN, gave `ABR_VERIFIED` "Verified via public ABN Lookup data: TELSTRA CORPORATION LIMITED was active and registered for GST on 2026-12-10" (16 December) |
 | Demo page on a phone | "Load messy sample invoice" returns six findings in under a second |
 
 ## Demo
@@ -204,7 +204,7 @@ check.
 - **Rate limiting** uses the Workers Rate Limiting binding rather than KV counters, because KV writes are not atomic.
 - **Documents come in as JSON.** Edge Auditor checks what an extractor (OCR or a vision model) produced; it does not read PDFs itself. A PDF stage would sit in front of the same queue: upload to R2, split by page, extract each page, then send the transactions here.
 - **Mixed supplies without line codes** spread the printed GST across the lines in proportion to their amounts. The total credit is right; the per-line split is an estimate until the lines carry GST codes.
-- **ABR checks** need a free GUID (`wrangler secret put ABR_GUID`). They use the ABR XML search with historical details, because the JSON endpoint only returns today's status and cannot answer for a past invoice date. If the register is down, the transaction proceeds with an `ABR_UNAVAILABLE` note.
+- **ABR checks** prefer the free GUID web service (`wrangler secret put ABR_GUID`), using the XML search with historical details, because the JSON endpoint only returns today's status and cannot answer for a past invoice date. Without a GUID they read the public ABN Lookup history page instead: allowed for general user agents by its robots.txt, identified by its own user agent, one request per ABN per 24 hours, and switchable off with `ABR_PUBLIC_LOOKUP=off`. A page scraper depends on the page's layout, so anything unexpected (a redesign, a bot challenge, an error) is reported as `ABR_UNAVAILABLE` and never as a cancelled ABN. The public demo buttons do not run lookups.
 - **Held duplicates** are not yet released by an API call: a false positive is resubmitted with a corrected invoice number or as a new transaction after review.
 - **Duplicate checks** run before the write; two identical invoices arriving in the same instant under different idempotency keys could both pass.
 
@@ -220,7 +220,7 @@ wrangler queues create edge-auditor-ingest-dlq
 wrangler d1 migrations apply edge-auditor --remote
 wrangler secret put WEBHOOK_MASTER_KEY
 wrangler secret put OPENROUTER_API_KEY       # optional, with AI_TOP_MODEL set
-wrangler secret put ABR_GUID                 # optional: live ABN/GST checks (free at abr.business.gov.au)
+wrangler secret put ABR_GUID                 # optional: ABR web service (free at abr.business.gov.au); without it the public ABN Lookup page is used
 ```
 
 Then add an R2 bucket lock rule on the `audit/` prefix for at least 5 years
