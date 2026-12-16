@@ -656,9 +656,12 @@ export function evaluateTransaction(
     } else if (supplier && supplierAbn && hasTaxable) {
       const format = isValidAbn(supplierAbn) ? "Format Valid" : "Format Invalid";
       findings.push({
-        code: supplier?.source === "unavailable" ? "ABR_UNAVAILABLE" : "ABR_PENDING",
+        code: supplier.source === "unavailable" ? "ABR_UNAVAILABLE" : supplier.source === "demo" ? "ABR_NOT_RUN" : "ABR_PENDING",
         severity: "info",
-        message: supplier?.source === "unavailable" ? `ABR Check: Register Unavailable (${format})` : `ABR Check: Pending API Key (${format})`,
+        message:
+          supplier.source === "unavailable" ? `ABR Check: Register Unavailable (${format})`
+          : supplier.source === "demo" ? `ABR Check: Not run in the demo (${format})`
+          : `ABR Check: Pending API Key (${format})`,
       });
     }
 

@@ -355,7 +355,7 @@ describe("duplicate fingerprint", () => {
 
 describe("public demo", () => {
   it("the messy sample lights up the guardrails", () => {
-    const r = runDemo("messy", false)!;
+    const r = runDemo("messy")!;
     expect(r.status).toBe("needs_review");
     expect(codes(r.findings)).toEqual(expect.arrayContaining(["DOC_TOTAL_MISMATCH", "DOC_LINES_TOTAL_MISMATCH", "NON_COMPLIANT_TAX_INVOICE", "ABN_INVALID", "NO_ABN_WITHHOLDING"]));
     expect(r.totals.creditClaimableCents).toBe(0);
@@ -363,13 +363,13 @@ describe("public demo", () => {
   });
 
   it("the docket sample uses the printed GST, and the clean one is approved", () => {
-    const d = runDemo("docket", false)!;
+    const d = runDemo("docket")!;
     expect(codes(d.findings)).toContain("MIXED_GST_SUPPLY");
     expect(d.totals.creditClaimableCents).toBe(200);
-    const c = runDemo("clean", false)!;
+    const c = runDemo("clean")!;
     expect(c.status).toBe("auto_approved");
     expect(c.totals.creditClaimableCents).toBe(4_600);
-    expect(codes(c.findings)).toContain("ABR_PENDING");
+    expect(c.findings.find((x) => x.code === "ABR_NOT_RUN")?.message).toBe("ABR Check: Not run in the demo (Format Valid)");
   });
 
   it("serves the page and audits only built-in samples, without an API key", async () => {

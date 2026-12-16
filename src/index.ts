@@ -98,7 +98,7 @@ async function route(request: Request, env: Env, ctx: ExecutionContext): Promise
     const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
     if (!(await withinRateLimit(env, `demo:${ip}`))) throw new HttpError(429, "rate limit exceeded");
     const body = parseJson(await readBody(request, 1024)) as { sample?: unknown };
-    const result = typeof body?.sample === "string" ? runDemo(body.sample, Boolean(env.ABR_GUID)) : null;
+    const result = typeof body?.sample === "string" ? runDemo(body.sample) : null;
     if (!result) throw new HttpError(404, "unknown sample");
     return json(result, 200);
   }

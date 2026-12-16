@@ -34,8 +34,8 @@ export interface AbrRecord {
 
 export interface SupplierStatus {
   abn: string;
-  /** "abr": the register answered. "unavailable": it did not (timeout, error). "not_configured": no ABR_GUID. */
-  source: "abr" | "unavailable" | "not_configured";
+  /** "abr": the register answered. "unavailable": it did not (timeout, error). "not_configured": no ABR_GUID. "demo": not looked up (public demo). */
+  source: "abr" | "unavailable" | "not_configured" | "demo";
   /** The date the status is for: the invoice date. */
   asAt: string;
   activeOnDate: boolean | null;

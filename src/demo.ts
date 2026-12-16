@@ -83,7 +83,7 @@ export const SAMPLES: Record<string, Sample> = {
   },
 };
 
-export function runDemo(id: string, abrConfigured: boolean) {
+export function runDemo(id: string) {
   const sample = SAMPLES[id];
   if (!sample) return null;
   const tx: TransactionInput = transactionSchema.parse(sample.tx);
@@ -94,7 +94,7 @@ export function runDemo(id: string, abrConfigured: boolean) {
   const abn = tx.taxInvoice?.sellerAbn ?? tx.counterparty.abn;
   const supplier: SupplierStatus | null =
     abn && isValidAbn(abn)
-      ? { abn: normalizeAbn(abn), source: abrConfigured ? "unavailable" : "not_configured", asAt: tx.date, activeOnDate: null, gstRegisteredOnDate: null, entityName: null }
+      ? { abn: normalizeAbn(abn), source: "demo", asAt: tx.date, activeOnDate: null, gstRegisteredOnDate: null, entityName: null }
       : null;
   const ev = evaluateTransaction(tx, classified, TENANT, TODAY, supplier);
   const needsReview = ev.findings.some((f) => f.severity === "error");
