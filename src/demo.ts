@@ -163,7 +163,7 @@ h2{font-size:16px;margin:0 0 10px}
   <button data-sample="clean">Clean tax invoice</button>
 </div>
 <div id="out" aria-live="polite"></div>
-<p class="muted">Demo only: built-in samples run through the real rules engine and arithmetic checks. Nothing is stored, and no AI model or register is called. Estimates, not tax advice.</p>
+<p class="muted">Demo only: built-in samples run through the real rules engine and arithmetic checks. Nothing is stored, and no AI model or register is called. Estimates, not tax advice. Edge Auditor is independent and is not endorsed by the ATO or the Australian Government.</p>
 </main>
 <script>
 const $ = (s) => document.querySelector(s);

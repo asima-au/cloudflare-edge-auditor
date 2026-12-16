@@ -182,6 +182,14 @@ describe("live ABR check", () => {
     expect(noKey).toMatchObject({ source: "not_configured", activeOnDate: null });
   });
 
+  it("labels a passing check as public ABN Lookup data, not an endorsement", () => {
+    const rec = parseAbrXml(CANCELLED_AND_DEREGISTERED);
+    const ev = evaluate({ date: "2026-05-01", taxInvoice: { ...purchase().taxInvoice!, issueDate: "2026-05-01" } }, statusOn(VALID_ABN, rec, "2026-05-01"));
+    const f = ev.findings.find((x) => x.code === "ABR_VERIFIED")!;
+    expect(f.message).toBe("Verified via public ABN Lookup data: DODGY SUBBIES PTY LTD was active and registered for GST on 2026-05-01");
+    expect(ev.totals.creditClaimableCents).toBe(10_000);
+  });
+
   it("shows a pending badge without an ABR GUID instead of failing", () => {
     const ev = evaluate({}, { abn: VALID_ABN, source: "not_configured", asAt: "2026-08-14", activeOnDate: null, gstRegisteredOnDate: null, entityName: null });
     const f = ev.findings.find((x) => x.code === "ABR_PENDING")!;

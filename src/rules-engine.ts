@@ -653,6 +653,15 @@ export function evaluateTransaction(
         });
       }
       supplierBlocksCredit = supplier.activeOnDate === false || supplier.gstRegisteredOnDate === false;
+      if (supplier.activeOnDate === true && supplier.gstRegisteredOnDate === true) {
+        // Wording per the ABR web services terms: a fact from public data, never an endorsement.
+        findings.push({
+          code: "ABR_VERIFIED",
+          severity: "info",
+          message: `Verified via public ABN Lookup data: ${supplier.entityName ?? supplier.abn} was active and registered for GST on ${supplier.asAt}`,
+          detail: { ...supplier },
+        });
+      }
     } else if (supplier && supplierAbn && hasTaxable) {
       const format = isValidAbn(supplierAbn) ? "Format Valid" : "Format Invalid";
       findings.push({

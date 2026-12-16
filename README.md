@@ -7,6 +7,9 @@
 > tests pass in CI. Not yet in production use with real client data. This is not
 > tax advice: the statutory figures are sourced from the ATO (see below), but
 > check them with a registered tax agent before relying on any output.
+> Edge Auditor is independent: it is not endorsed by, certified by or
+> affiliated with the ATO, the ABR or the Australian Government. ABN checks
+> read public ABN Lookup data.
 
 An Australian GST, BAS and payroll compliance engine on Cloudflare Workers.
 Deterministic tax rules do the work; AI is used only to label a line's GST
@@ -64,7 +67,7 @@ conservative default and review instead, so a long rate limit never dead-letters
 - **AI containment**: the model chooses from fixed enums, its JSON is schema-checked, it cannot override a client- or rule-given treatment, and the transaction text is passed as data.
 - **Never trust extracted maths**: whatever extracted the document's subtotal, GST and total, `math-gate.ts` re-checks them in integer cents. A failure is an error finding with the exact discrepancy in `detail` (`expectedCents`, `actualCents`, `differenceCents`, `toleranceCents`), and the transaction goes to `GET /v1/review` instead of being auto-approved.
 - **Mixed GST supplies**: a docket whose GST is not 0 and not 10% of its subtotal mixes taxable and GST-free items. Lines with printed GST codes (`printedTaxable`, `printedTaxCode`) are classified from them; without codes, the printed GST is used (spread across the lines) rather than 1/11 of the total.
-- **Tax invoices over $82.50**: a GST credit is held (`NON_COMPLIANT_TAX_INVOICE`, an error) unless the document is identified as a tax invoice and the supplier's ABN is valid. With `ABR_GUID` set, "valid" also means active and registered for GST on the invoice date, from the ABR's history; a cancelled ABN is treated as no ABN (47% withholding), and an unregistered supplier's "GST" is never claimed at any amount. Without the GUID, findings show `ABR Check: Pending API Key (Format Valid)`.
+- **Tax invoices over $82.50**: a GST credit is held (`NON_COMPLIANT_TAX_INVOICE`, an error) unless the document is identified as a tax invoice and the supplier's ABN is valid. With `ABR_GUID` set, "valid" also means active and registered for GST on the invoice date, from the ABR's history; a cancelled ABN is treated as no ABN (47% withholding), and an unregistered supplier's "GST" is never claimed at any amount. A passing check is reported as `Verified via public ABN Lookup data`; without the GUID, findings show `ABR Check: Pending API Key (Format Valid)`. The GUID is free and read-only: it registers no business and creates no tax obligation.
 - **Duplicates before the ledger**: a fingerprint of supplier ABN, normalised invoice number, invoice date and exact total; with no invoice number, ABN and exact total within a day. A match is `DUPLICATE_SUSPECTED` and the transaction is stored but held: no journal lines, no BAS amounts, until reviewed.
 - **Privacy**: model prompts and log lines are scrubbed of BSBs, account numbers, card numbers and TFNs (ABNs are kept). OpenRouter calls ask for `provider: { data_collection: "deny", zdr: true }`, so they route only to providers that do not store or train on prompts. Workers AI does not train on customer data.
 
