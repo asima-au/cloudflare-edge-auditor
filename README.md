@@ -3,7 +3,7 @@
 [![Tests](https://github.com/asima-au/cloudflare-edge-auditor/actions/workflows/test.yml/badge.svg)](https://github.com/asima-au/cloudflare-edge-auditor/actions/workflows/test.yml)
 
 > **Status:** deployed and tested live on Cloudflare (10 and 16 December 2026,
-> test instance; [results below](#live-test-10-december-2026)). 97 automated
+> test instance; [results below](#live-test-10-december-2026)). 98 automated
 > tests pass in CI. Not yet in production use with real client data. This is not
 > tax advice: the statutory figures are sourced from the ATO (see below), but
 > check them with a registered tax agent before relying on any output.
